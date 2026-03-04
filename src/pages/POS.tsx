@@ -4,16 +4,26 @@ import { motion, AnimatePresence } from 'framer-motion';
 import { Plus, Minus, Trash2, ShoppingBag, X, CreditCard, Banknote, QrCode, Wallet, CheckCircle, Clock, AlertCircle, Users, Lock, Printer, Share2, Download, Mail, MessageCircle, Copy, FileText, Smartphone } from 'lucide-react';
 import LicenseCountdownBadge from '@/components/LicenseCountdownBadge';
 import { useNotification } from '@/components/NotificationProvider';
+import { printToBluetoothPrinter, saveReceiptAsPDF, shareReceiptNative, printReceiptHTML } from '@/lib/mobilePrint';
 
 type NotifyHandler = (options: { type?: 'success' | 'error' | 'warning' | 'info'; title?: string; message: string; duration?: number }) => void;
 
 export default function POS() {
-  const { products, categories, cart, addToCart, removeFromCart, updateCartQuantity, clearCart, createOrder, currentUser, settings, loadProducts, storage } = useStore();
+  const { products, categories, cart, addToCart, removeFromCart, updateCartQuantity, clearCart, createOrder, createCategory, loadCategories, currentUser, settings, loadProducts, storage, currentBranch } = useStore();
   const { notify } = useNotification();
   const [selectedCategory, setSelectedCategory] = useState<string>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [paymentMethod, setPaymentMethod] = useState<'cash' | 'card' | 'debit' | 'qris' | 'digital'>('cash');
   const [paymentReference, setPaymentReference] = useState('');
+  const [discount, setDiscount] = useState(0);
+  const [customerName, setCustomerName] = useState('');
+  const [customerPhone, setCustomerPhone] = useState('');
+  const [cashReceived, setCashReceived] = useState(0);
+  const [orderNotes, setOrderNotes] = useState('');
+  const [payments, setPayments] = useState<{ method: 'cash' | 'card' | 'debit' | 'qris' | 'digital'; amount: number; reference?: string }[]>([]);
+  const [splitPaymentAmount, setSplitPaymentAmount] = useState(0);
+  const [splitPaymentMethod, setSplitPaymentMethod] = useState<'cash' | 'card' | 'debit' | 'qris' | 'digital'>('cash');
+  const [splitPaymentReference, setSplitPaymentReference] = useState('');
   const [showPaymentModal, setShowPaymentModal] = useState(false);
   const [isDesktop, setIsDesktop] = useState(true);
   const [selectedTable, setSelectedTable] = useState<string>('');
@@ -25,21 +35,47 @@ export default function POS() {
   const [showReceiptModal, setShowReceiptModal] = useState(false);
   const [lastOrder, setLastOrder] = useState<any>(null);
   const [showShareModal, setShowShareModal] = useState(false);
+  const [showCategoryModal, setShowCategoryModal] = useState(false);
+  const [newCategoryName, setNewCategoryName] = useState('');
+  const [newCategoryColor, setNewCategoryColor] = useState('#00ff88');
+  const [showCreateTableModal, setShowCreateTableModal] = useState(false);
+  const [newTableNumber, setNewTableNumber] = useState('');
+  const [newTableCapacity, setNewTableCapacity] = useState(4);
 
-  // Helper function untuk handle save PDF
-  const handleSavePDFPOS = () => {
+  // Scroll to cart function for mobile
+  const scrollToCart = () => {
+    const cartElement = document.getElementById('cart-section');
+    if (cartElement) {
+      cartElement.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+  };
+
+  // Handle print with multiple options
+  const handlePrint = async () => {
     if (!lastOrder) return;
-    const pdfContent = generatePDFContent(lastOrder, settings);
-    const blob = new Blob([pdfContent], { type: 'text/plain' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `struk-${lastOrder.id}.pdf`;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    URL.revokeObjectURL(url);
-    setShowShareModal(false);
+
+    try {
+      // Use new Bluetooth thermal printer plugin on Android
+      await printToBluetoothPrinter(lastOrder, settings, notify);
+      return;
+    } catch (error) {
+      console.log('Bluetooth print failed, falling back to HTML print:', error);
+    }
+
+    // Fallback to HTML print (desktop/web)
+    printReceiptHTML(lastOrder);
+  };
+
+  // Handle save as PDF/Image
+  const handleSavePDF = async () => {
+    if (!lastOrder) return;
+    await saveReceiptAsPDF(lastOrder, settings, notify);
+  };
+
+  // Handle native share
+  const handleShare = async () => {
+    if (!lastOrder) return;
+    await shareReceiptNative(lastOrder, settings, notify);
   };
   
 
@@ -122,6 +158,58 @@ export default function POS() {
       }
     } catch (error) {
       console.error('Failed to load tables:', error);
+    }
+  };
+
+  const handleCreateTable = async () => {
+    if (!newTableNumber.trim()) {
+      notify({
+        type: 'error',
+        message: 'Nomor meja tidak boleh kosong',
+      });
+      return;
+    }
+
+    try {
+      if (storage && currentBranch) {
+        await storage.createTable({
+          number: newTableNumber,
+          capacity: newTableCapacity,
+          status: 'available' as const,
+          branchId: currentBranch,
+        });
+        
+        // Log table create
+        if (currentUser) {
+          await storage.createActivityLog({
+            category: 'table',
+            action: 'create',
+            description: `Tambah meja baru dari POS: Meja ${newTableNumber}`,
+            userId: currentUser.id,
+            userName: currentUser.username,
+            branchId: currentBranch,
+            details: {
+              tableNumber: newTableNumber,
+              capacity: newTableCapacity,
+            },
+          });
+        }
+        
+        await loadTables();
+        setShowCreateTableModal(false);
+        setNewTableNumber('');
+        setNewTableCapacity(4);
+        notify({
+          type: 'success',
+          message: `Meja ${newTableNumber} berhasil dibuat`,
+        });
+      }
+    } catch (error) {
+      console.error('Failed to create table:', error);
+      notify({
+        type: 'error',
+        message: 'Gagal membuat meja baru',
+      });
     }
   };
 
@@ -221,6 +309,23 @@ export default function POS() {
               );
             })}
           </div>
+          <button
+            className="btn btn-primary"
+            onClick={() => setShowCreateTableModal(true)}
+            style={{
+              width: '100%',
+              padding: '10px 12px',
+              fontSize: '13px',
+              fontWeight: 600,
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              gap: '8px',
+            }}
+          >
+            <Plus size={16} />
+            Tambah Meja
+          </button>
         </div>
 
         {selectedTable ? (
@@ -245,6 +350,7 @@ export default function POS() {
                         description: `Void clear cart meja ${active?.number || selectedTable}`,
                         userId: currentUser.id,
                         userName: currentUser.username,
+                        branchId: currentBranch || '',
                         details: {
                           tableId: selectedTable,
                           tableNumber: active?.number,
@@ -384,31 +490,109 @@ export default function POS() {
     tax = cartTotal * (taxRate / (1 + taxRate)); // Tax untuk laporan: 70000 * (0.1/1.1) = 6363.64
   }
 
+  const handleQuickCreateCategory = async () => {
+    if (!newCategoryName.trim()) {
+      notify({
+        type: 'warning',
+        title: 'Nama kategori wajib',
+        message: 'Silakan isi nama kategori terlebih dahulu.',
+      });
+      return;
+    }
+
+    try {
+      const categoryData = {
+        name: newCategoryName.trim(),
+        color: newCategoryColor,
+        branchId: currentBranch || '',
+      };
+
+      const newCategory = await createCategory(categoryData);
+      
+      // Log category create
+      if (storage && currentUser) {
+        await storage.createActivityLog({
+          category: 'product',
+          action: 'create',
+          description: `Tambah kategori baru dari POS: ${categoryData.name}`,
+          userId: currentUser.id,
+          userName: currentUser.username,
+          branchId: currentBranch || '',
+          details: {
+            categoryId: newCategory.id,
+            categoryName: categoryData.name,
+            color: categoryData.color,
+            createdFrom: 'POS',
+          },
+        });
+      }
+      
+      // Reload categories
+      await loadCategories();
+      
+      // Reset form and close modal
+      setShowCategoryModal(false);
+      setNewCategoryName('');
+      setNewCategoryColor('#00ff88');
+      
+      notify({
+        type: 'success',
+        title: 'Kategori berhasil dibuat',
+        message: `Kategori "${categoryData.name}" berhasil ditambahkan.`,
+      });
+    } catch (error) {
+      console.error('Failed to create category:', error);
+      notify({
+        type: 'error',
+        title: 'Buat kategori gagal',
+        message: 'Gagal membuat kategori. Coba lagi ya.',
+      });
+    }
+  };
+
   const handleCheckout = async () => {
     if (cart.length === 0 || !currentUser) return;
 
     const orderItems = cart.map((item) => ({
       productId: item.productId,
+      name: item.productName,
       productName: item.productName,
       quantity: item.quantity,
       price: item.price,
       subtotal: item.price * item.quantity,
+      notes: undefined,
     }));
 
     const selectedTableData = tables.find((t) => t.id === selectedTable);
+    const totalAfterDiscount = finalTotal - discount;
+    
+    // Use split payments if available, otherwise use single payment for backward compatibility
+    const finalPayments = payments.length > 0 
+      ? payments 
+      : [{
+          method: paymentMethod,
+          amount: totalAfterDiscount,
+          reference: paymentMethod !== 'cash' ? paymentReference : undefined,
+        }];
+    
     const order = {
       items: orderItems,
       subtotal: subtotal,
       tax,
-      discount: 0,
-      total: finalTotal,
+      discount: discount,
+      total: totalAfterDiscount,
       userId: currentUser.id,
       userName: currentUser.username,
+      customerName: customerName || undefined,
+      customerPhone: customerPhone || undefined,
       tableId: selectedTable || undefined,
       tableNumber: selectedTableData?.number || undefined,
       status: 'completed' as const,
-      paymentMethod,
-      paymentReference: paymentMethod !== 'cash' ? paymentReference : undefined,
+      paymentMethod: paymentMethod, // backward compatibility
+      paymentReference: paymentMethod !== 'cash' ? paymentReference : undefined, // backward compatibility
+      payments: finalPayments,
+      notes: orderNotes || undefined,
+      branchId: currentBranch || '',
     };
 
     try {
@@ -422,6 +606,7 @@ export default function POS() {
           description: `Order baru - ${selectedTableData?.number ? `Meja ${selectedTableData.number}` : 'Tanpa meja'}`,
           userId: currentUser.id,
           userName: currentUser.username,
+          branchId: currentBranch || '',
           details: {
             orderId: createdOrder.id,
             orderTotal: finalTotal,
@@ -455,6 +640,7 @@ export default function POS() {
                 reason: 'Penjualan',
                 userId: currentUser.id,
                 userName: currentUser.username,
+                branchId: currentBranch || '',
                 notes: `Order #${createdOrder.id}`,
               });
               
@@ -466,6 +652,7 @@ export default function POS() {
                   description: `Stock keluar dari order: ${item.productName} (-${item.quantity})`,
                   userId: currentUser.id,
                   userName: currentUser.username,
+                  branchId: currentBranch || '',
                   details: {
                     productId: item.productId,
                     productName: item.productName,
@@ -504,6 +691,19 @@ export default function POS() {
       });
       setShowPaymentModal(false);
       setShowReceiptModal(true);
+      
+      // Reset payment fields
+      setDiscount(0);
+      setCustomerName('');
+      setCustomerPhone('');
+      setCashReceived(0);
+      setOrderNotes('');
+      setPaymentMethod('cash');
+      setPaymentReference('');
+      setPayments([]);
+      setSplitPaymentAmount(0);
+      setSplitPaymentMethod('cash');
+      setSplitPaymentReference('');
       
       // Clear cart and remove from table carts
       if (selectedTable) {
@@ -576,21 +776,34 @@ export default function POS() {
 
         {/* Products Section */}
         <div>
-          {/* Search & Category Filter */}
-          <div style={{ marginBottom: '16px', display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
-            <input
-              type="text"
-              className="input"
-              placeholder="Cari produk..."
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              style={{ flex: 1, minWidth: '200px' }}
-            />
-            <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+          {/* Search & Category Filter - Sticky */}
+          <div 
+            style={{ 
+              position: 'sticky',
+              top: isDesktop ? '0' : '0',
+              zIndex: 10,
+              background: 'var(--bg-primary)',
+              paddingTop: '8px',
+              paddingBottom: '16px',
+              marginBottom: '16px',
+              borderBottom: '1px solid var(--border-color)',
+            }}
+          >
+            <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', marginBottom: '12px' }}>
+              <input
+                type="text"
+                className="input"
+                placeholder="Cari produk..."
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                style={{ flex: 1, minWidth: '200px' }}
+              />
+            </div>
+            <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', overflowX: 'auto', paddingBottom: '4px' }}>
               <button
                 className={`btn ${selectedCategory === 'all' ? 'btn-primary' : 'btn-secondary'}`}
                 onClick={() => setSelectedCategory('all')}
-                style={{ fontSize: '13px', padding: '8px 16px' }}
+                style={{ fontSize: '13px', padding: '8px 16px', whiteSpace: 'nowrap' }}
               >
                 Semua
               </button>
@@ -599,11 +812,19 @@ export default function POS() {
                   key={cat.id}
                   className={`btn ${selectedCategory === cat.id ? 'btn-primary' : 'btn-secondary'}`}
                   onClick={() => setSelectedCategory(cat.id)}
-                  style={{ fontSize: '13px', padding: '8px 16px' }}
+                  style={{ fontSize: '13px', padding: '8px 16px', whiteSpace: 'nowrap' }}
                 >
                   {cat.name}
                 </button>
               ))}
+              <button
+                className="btn btn-secondary"
+                onClick={() => setShowCategoryModal(true)}
+                style={{ fontSize: '13px', padding: '8px 12px', minWidth: 'auto', whiteSpace: 'nowrap' }}
+                title="Tambah Kategori Baru"
+              >
+                <Plus size={16} />
+              </button>
             </div>
           </div>
 
@@ -670,6 +891,7 @@ export default function POS() {
 
         {/* Cart Section */}
         <div
+          id="cart-section"
           className="card"
           style={{
             position: isDesktop ? 'sticky' : 'relative',
@@ -698,6 +920,7 @@ export default function POS() {
                         description: 'Void clear cart',
                         userId: currentUser.id,
                         userName: currentUser.username,
+                        branchId: currentBranch || '',
                         details: {
                           voidPin: settings.voidPin || '',
                           voidBy: currentUser.username,
@@ -765,6 +988,7 @@ export default function POS() {
                                   description: `Void item: ${item.productName}`,
                                   userId: currentUser.id,
                                   userName: currentUser.username,
+                                  branchId: currentBranch || '',
                                   details: {
                                     productId: item.productId,
                                     productName: item.productName,
@@ -909,6 +1133,206 @@ export default function POS() {
               )}
               
               <div style={{ display: 'flex', flexDirection: 'column', gap: '12px', marginBottom: '24px' }}>
+                <div>
+                  <label style={{ display: 'block', marginBottom: '8px', fontSize: '14px', fontWeight: 500 }}>
+                    Nama Pelanggan (Optional)
+                  </label>
+                  <input
+                    type="text"
+                    className="input"
+                    placeholder="Cth: Budi Santoso"
+                    value={customerName}
+                    onChange={(e) => setCustomerName(e.target.value)}
+                    style={{ width: '100%' }}
+                  />
+                </div>
+                
+                <div>
+                  <label style={{ display: 'block', marginBottom: '8px', fontSize: '14px', fontWeight: 500 }}>
+                    No. Telepon (Optional)
+                  </label>
+                  <input
+                    type="tel"
+                    className="input"
+                    placeholder="Cth: 081234567890"
+                    value={customerPhone}
+                    onChange={(e) => setCustomerPhone(e.target.value)}
+                    style={{ width: '100%' }}
+                  />
+                </div>
+                
+                <div>
+                  <label style={{ display: 'block', marginBottom: '8px', fontSize: '14px', fontWeight: 500 }}>
+                    Diskon (Rp)
+                  </label>
+                  <input
+                    type="text"
+                    className="input"
+                    placeholder="0"
+                    value={discount || ''}
+                    onChange={(e) => {
+                      const val = e.target.value.replace(/[^0-9]/g, '');
+                      setDiscount(val ? parseInt(val, 10) : 0);
+                    }}
+                    style={{ width: '100%' }}
+                    inputMode="numeric"
+                  />
+                  <p style={{ color: '#00ff88', fontSize: '12px', marginTop: '4px', fontWeight: 600 }}>
+                    Total setelah diskon: Rp {(finalTotal - discount).toLocaleString('id-ID')}
+                  </p>
+                </div>
+                
+                <div>
+                  <label style={{ display: 'block', marginBottom: '8px', fontSize: '14px', fontWeight: 500 }}>
+                    Catatan/Request (Optional)
+                  </label>
+                  <textarea
+                    className="input"
+                    placeholder="Cth: Tanpa gula, pesan 3 gelas..."
+                    value={orderNotes}
+                    onChange={(e) => setOrderNotes(e.target.value)}
+                    style={{ width: '100%', minHeight: '60px', resize: 'vertical' }}
+                  />
+                </div>
+              </div>
+              
+              {paymentMethod === 'cash' && (
+                <div style={{ marginBottom: '24px', padding: '12px', background: 'rgba(0, 255, 136, 0.1)', borderRadius: '8px', border: '1px solid #00ff88' }}>
+                  <label style={{ display: 'block', marginBottom: '8px', fontSize: '14px', fontWeight: 500 }}>
+                    Jumlah Tunai Diterima
+                  </label>
+                  <input
+                    type="text"
+                    className="input"
+                    placeholder="0"
+                    value={cashReceived || ''}
+                    onChange={(e) => {
+                      const val = e.target.value.replace(/[^0-9]/g, '');
+                      setCashReceived(val ? parseInt(val, 10) : 0);
+                    }}
+                    style={{ width: '100%', marginBottom: '8px' }}
+                    inputMode="numeric"
+                  />
+                  <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '13px', marginBottom: '4px' }}>
+                    <span style={{ color: '#a0a0b0' }}>Total:</span>
+                    <span style={{ fontWeight: 600 }}>Rp {(finalTotal - discount).toLocaleString('id-ID')}</span>
+                  </div>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '13px', marginBottom: '4px' }}>
+                    <span style={{ color: '#a0a0b0' }}>Tunai:</span>
+                    <span style={{ fontWeight: 600 }}>Rp {cashReceived.toLocaleString('id-ID')}</span>
+                  </div>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '15px', fontWeight: 700, color: '#00ff88', paddingTop: '8px', borderTop: '1px solid rgba(0, 255, 136, 0.3)' }}>
+                    <span>Kembalian:</span>
+                    <span>Rp {Math.max(0, cashReceived - (finalTotal - discount)).toLocaleString('id-ID')}</span>
+                  </div>
+                </div>
+              )}
+              
+              {/* Split Bill Section */}
+              {payments.length > 0 && (
+                <div style={{ marginBottom: '24px', padding: '12px', background: 'rgba(0, 212, 255, 0.1)', borderRadius: '8px', border: '1px solid rgba(0, 212, 255, 0.3)' }}>
+                  <h3 style={{ fontSize: '14px', fontWeight: 600, marginBottom: '12px', color: '#00d4ff' }}>Split Payment</h3>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', marginBottom: '12px' }}>
+                    {payments.map((payment, idx) => (
+                      <div key={idx} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '8px', background: 'rgba(0, 0, 0, 0.3)', borderRadius: '4px' }}>
+                        <span style={{ fontSize: '12px', color: '#a0a0b0' }}>
+                          {payment.method === 'cash' ? '💰' : payment.method === 'card' ? '💳' : '📱'} {payment.method.toUpperCase()}
+                        </span>
+                        <span style={{ fontSize: '12px', fontWeight: 600 }}>Rp {payment.amount.toLocaleString('id-ID')}</span>
+                        <button
+                          className="btn btn-danger"
+                          onClick={() => setPayments(payments.filter((_, i) => i !== idx))}
+                          style={{ padding: '2px 6px', fontSize: '10px', minWidth: 'auto' }}
+                        >
+                          Hapus
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                  <div style={{ fontSize: '12px', display: 'flex', justifyContent: 'space-between', paddingTop: '8px', borderTop: '1px solid rgba(0, 212, 255, 0.2)' }}>
+                    <span style={{ color: '#a0a0b0' }}>Total:</span>
+                    <span style={{ fontWeight: 600, color: '#00d4ff' }}>Rp {payments.reduce((sum, p) => sum + p.amount, 0).toLocaleString('id-ID')}</span>
+                  </div>
+                  {payments.reduce((sum, p) => sum + p.amount, 0) !== finalTotal && (
+                    <div style={{ fontSize: '12px', color: '#ffe66d', marginTop: '8px' }}>
+                      Sisa: Rp {(finalTotal - payments.reduce((sum, p) => sum + p.amount, 0)).toLocaleString('id-ID')}
+                    </div>
+                  )}
+                </div>
+              )}
+              
+              {/* Add Split Payment Input */}
+              <div style={{ marginBottom: '24px', padding: '12px', background: 'rgba(100, 200, 255, 0.08)', borderRadius: '8px', border: '1px dashed rgba(0, 212, 255, 0.3)' }}>
+                <h3 style={{ fontSize: '14px', fontWeight: 600, marginBottom: '12px', color: '#00d4ff' }}>Tambah Pembayaran</h3>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', marginBottom: '12px' }}>
+                  <div>
+                    <label style={{ fontSize: '12px', color: '#a0a0b0', display: 'block', marginBottom: '4px' }}>Metode</label>
+                    <select
+                      className="input"
+                      value={splitPaymentMethod}
+                      onChange={(e) => setSplitPaymentMethod(e.target.value as any)}
+                      style={{ width: '100%', fontSize: '12px' }}
+                    >
+                      <option value="cash">Tunai</option>
+                      <option value="card">Kartu Kredit</option>
+                      <option value="debit">Debit</option>
+                      <option value="qris">QRIS</option>
+                      <option value="digital">Digital Wallet</option>
+                    </select>
+                  </div>
+                  
+                  <div>
+                    <label style={{ fontSize: '12px', color: '#a0a0b0', display: 'block', marginBottom: '4px' }}>Jumlah</label>
+                    <input
+                      type="text"
+                      className="input"
+                      placeholder="0"
+                      value={splitPaymentAmount || ''}
+                      onChange={(e) => {
+                        const val = e.target.value.replace(/[^0-9]/g, '');
+                        setSplitPaymentAmount(val ? parseInt(val, 10) : 0);
+                      }}
+                      inputMode="numeric"
+                      style={{ width: '100%', fontSize: '12px' }}
+                    />
+                  </div>
+                  
+                  {splitPaymentMethod !== 'cash' && (
+                    <div>
+                      <label style={{ fontSize: '12px', color: '#a0a0b0', display: 'block', marginBottom: '4px' }}>Ref Code</label>
+                      <input
+                        type="text"
+                        className="input"
+                        placeholder="No. Referensi"
+                        value={splitPaymentReference}
+                        onChange={(e) => setSplitPaymentReference(e.target.value)}
+                        style={{ width: '100%', fontSize: '12px' }}
+                      />
+                    </div>
+                  )}
+                  
+                  <button
+                    className="btn btn-primary"
+                    onClick={() => {
+                      if (splitPaymentAmount > 0) {
+                        setPayments([...payments, {
+                          method: splitPaymentMethod,
+                          amount: splitPaymentAmount,
+                          reference: splitPaymentMethod !== 'cash' ? splitPaymentReference : undefined,
+                        }]);
+                        setSplitPaymentAmount(0);
+                        setSplitPaymentMethod('cash');
+                        setSplitPaymentReference('');
+                      }
+                    }}
+                    style={{ fontSize: '12px', padding: '6px' }}
+                  >
+                    Tambah Pembayaran
+                  </button>
+                </div>
+              </div>
+              
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '12px', marginBottom: '24px' }}>
                 <button
                   className={`btn ${paymentMethod === 'cash' ? 'btn-primary' : 'btn-secondary'}`}
                   onClick={() => {
@@ -977,9 +1401,13 @@ export default function POS() {
                   className="btn btn-primary"
                   onClick={handleCheckout}
                   style={{ flex: 1 }}
-                  disabled={paymentMethod !== 'cash' && !paymentReference.trim()}
+                  disabled={
+                    payments.length > 0 
+                      ? payments.reduce((sum, p) => sum + p.amount, 0) !== finalTotal
+                      : paymentMethod !== 'cash' && !paymentReference.trim()
+                  }
                 >
-                  Bayar Rp {finalTotal.toLocaleString('id-ID')}
+                  Bayar Rp {(finalTotal - discount).toLocaleString('id-ID')}
                 </button>
               </div>
             </motion.div>
@@ -1313,73 +1741,10 @@ export default function POS() {
                   </button>
                   <button
                     className="btn btn-secondary"
-                    onClick={async () => {
-                      // Share native Android sesuai preview
-                      const receiptElement = document.getElementById('receipt-content');
-                      if (receiptElement && navigator.share) {
-                        try {
-                          const receiptText = receiptElement.innerText || receiptElement.textContent || '';
-                          
-                          // Coba share sebagai file HTML
-                          if (navigator.canShare) {
-                            const htmlContent = receiptElement.outerHTML;
-                            const blob = new Blob([htmlContent], { type: 'text/html' });
-                            const file = new File([blob], `struk-${lastOrder.id}.html`, { type: 'text/html' });
-                            
-                            if (navigator.canShare({ files: [file] })) {
-                              await navigator.share({
-                                title: 'Struk Pembayaran',
-                                text: 'Struk sesuai preview',
-                                files: [file],
-                              });
-                              return;
-                            }
-                          }
-                          
-                          // Fallback: share sebagai text
-                          await navigator.share({
-                            title: 'Struk Pembayaran',
-                            text: receiptText,
-                          });
-                        } catch (error: any) {
-                          if (error.name !== 'AbortError') {
-                            console.error('Share failed:', error);
-                          }
-                        }
-                      }
-                    }}
-                    onTouchEnd={async (e) => {
+                    onClick={handleShare}
+                    onTouchEnd={(e) => {
                       e.preventDefault();
-                      const receiptElement = document.getElementById('receipt-content');
-                      if (receiptElement && navigator.share) {
-                        try {
-                          const receiptText = receiptElement.innerText || receiptElement.textContent || '';
-                          
-                          if (navigator.canShare) {
-                            const htmlContent = receiptElement.outerHTML;
-                            const blob = new Blob([htmlContent], { type: 'text/html' });
-                            const file = new File([blob], `struk-${lastOrder.id}.html`, { type: 'text/html' });
-                            
-                            if (navigator.canShare({ files: [file] })) {
-                              await navigator.share({
-                                title: 'Struk Pembayaran',
-                                text: 'Struk sesuai preview',
-                                files: [file],
-                              });
-                              return;
-                            }
-                          }
-                          
-                          await navigator.share({
-                            title: 'Struk Pembayaran',
-                            text: receiptText,
-                          });
-                        } catch (error: any) {
-                          if (error.name !== 'AbortError') {
-                            console.error('Share failed:', error);
-                          }
-                        }
-                      }
+                      handleShare();
                     }}
                     style={{ padding: '8px', minWidth: 'auto' }}
                     title="Share Native Android"
@@ -1388,93 +1753,10 @@ export default function POS() {
                   </button>
                   <button
                     className="btn btn-secondary"
-                    onClick={async () => {
-                      // Coba Bluetooth printer dulu (untuk thermal printer)
-                      if ('bluetooth' in navigator) {
-                        try {
-                          await printToBluetoothPrinter(lastOrder, settings, notify);
-                          return;
-                        } catch (error: any) {
-                          console.log('Bluetooth print failed, trying HTML print:', error);
-                          // Continue to HTML print
-                        }
-                      }
-                      
-                      // Print sesuai preview HTML yang ditampilkan
-                      const receiptElement = document.getElementById('receipt-content');
-                      if (receiptElement) {
-                        const printWindow = window.open('', '_blank');
-                        if (printWindow) {
-                          printWindow.document.write(`
-                            <!DOCTYPE html>
-                            <html>
-                              <head>
-                                <title>Struk ${lastOrder.id}</title>
-                                <style>
-                                  body { margin: 0; padding: 20px; font-family: monospace; }
-                                  @media print {
-                                    body { padding: 0; }
-                                  }
-                                </style>
-                              </head>
-                              <body>
-                                ${receiptElement.outerHTML}
-                              </body>
-                            </html>
-                          `);
-                          printWindow.document.close();
-                          printWindow.onload = () => {
-                            printWindow.print();
-                          };
-                        } else {
-                          // Fallback: print langsung
-                          window.print();
-                        }
-                      }
-                    }}
-                    onTouchEnd={async (e) => {
+                    onClick={handlePrint}
+                    onTouchEnd={(e) => {
                       e.preventDefault();
-                      // Coba Bluetooth printer dulu (untuk thermal printer)
-                      if ('bluetooth' in navigator) {
-                        try {
-                          await printToBluetoothPrinter(lastOrder, settings, notify);
-                          return;
-                        } catch (error: any) {
-                          console.log('Bluetooth print failed, trying HTML print:', error);
-                          // Continue to HTML print
-                        }
-                      }
-                      
-                      // Print sesuai preview HTML yang ditampilkan
-                      const receiptElement = document.getElementById('receipt-content');
-                      if (receiptElement) {
-                        const printWindow = window.open('', '_blank');
-                        if (printWindow) {
-                          printWindow.document.write(`
-                            <!DOCTYPE html>
-                            <html>
-                              <head>
-                                <title>Struk ${lastOrder.id}</title>
-                                <style>
-                                  body { margin: 0; padding: 20px; font-family: monospace; }
-                                  @media print {
-                                    body { padding: 0; }
-                                  }
-                                </style>
-                              </head>
-                              <body>
-                                ${receiptElement.outerHTML}
-                              </body>
-                            </html>
-                          `);
-                          printWindow.document.close();
-                          printWindow.onload = () => {
-                            printWindow.print();
-                          };
-                        } else {
-                          window.print();
-                        }
-                      }
+                      handlePrint();
                     }}
                     style={{ padding: '8px', minWidth: 'auto' }}
                     title="Print (Bluetooth Thermal atau Preview HTML)"
@@ -1849,10 +2131,10 @@ export default function POS() {
 
                   <button
                     className="btn btn-secondary"
-                    onClick={handleSavePDFPOS}
+                    onClick={handleSavePDF}
                     onTouchEnd={(e) => {
                       e.preventDefault();
-                      handleSavePDFPOS();
+                      handleSavePDF();
                     }}
                     style={{ justifyContent: 'flex-start', padding: '16px' }}
                   >
@@ -1894,6 +2176,316 @@ export default function POS() {
           </motion.div>
         )}
       </AnimatePresence>
+
+      {/* Quick Category Creation Modal */}
+      <AnimatePresence>
+        {showCategoryModal && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            style={{
+              position: 'fixed',
+              top: 0,
+              left: 0,
+              right: 0,
+              bottom: 0,
+              background: 'rgba(0, 0, 0, 0.8)',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              zIndex: 1000,
+              padding: '20px',
+            }}
+            onClick={() => {
+              setShowCategoryModal(false);
+              setNewCategoryName('');
+              setNewCategoryColor('#00ff88');
+            }}
+          >
+            <motion.div
+              initial={{ scale: 0.9, opacity: 0 }}
+              animate={{ scale: 1, opacity: 1 }}
+              exit={{ scale: 0.9, opacity: 0 }}
+              className="card"
+              style={{ maxWidth: '400px', width: '100%' }}
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '24px' }}>
+                <h2 style={{ fontSize: '20px', fontWeight: 700 }}>
+                  Tambah Kategori Cepat
+                </h2>
+                <button
+                  className="btn btn-secondary"
+                  onClick={() => {
+                    setShowCategoryModal(false);
+                    setNewCategoryName('');
+                    setNewCategoryColor('#00ff88');
+                  }}
+                  style={{ padding: '8px', minWidth: 'auto' }}
+                >
+                  <X size={20} />
+                </button>
+              </div>
+
+              <form onSubmit={(e) => {
+                e.preventDefault();
+                handleQuickCreateCategory();
+              }}>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
+                  <div>
+                    <label style={{ display: 'block', marginBottom: '8px', fontSize: '14px', fontWeight: 500 }}>
+                      Nama Kategori *
+                    </label>
+                    <input
+                      type="text"
+                      className="input"
+                      value={newCategoryName}
+                      onChange={(e) => setNewCategoryName(e.target.value)}
+                      placeholder="Contoh: Makanan, Minuman, Snack"
+                      required
+                      autoFocus
+                    />
+                  </div>
+                  
+                  <div>
+                    <label style={{ display: 'block', marginBottom: '8px', fontSize: '14px', fontWeight: 500 }}>
+                      Warna Kategori
+                    </label>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+                      <div
+                        style={{
+                          width: '32px',
+                          height: '32px',
+                          borderRadius: '6px',
+                          background: newCategoryColor,
+                          border: '2px solid var(--border-color)',
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                          fontSize: '16px',
+                        }}
+                      >
+                        📂
+                      </div>
+                      <input
+                        type="color"
+                        value={newCategoryColor}
+                        onChange={(e) => setNewCategoryColor(e.target.value)}
+                        style={{
+                          width: '50px',
+                          height: '32px',
+                          border: 'none',
+                          borderRadius: '6px',
+                          cursor: 'pointer',
+                        }}
+                      />
+                      <div style={{ flex: 1 }}>
+                        <input
+                          type="text"
+                          className="input"
+                          value={newCategoryColor}
+                          onChange={(e) => setNewCategoryColor(e.target.value)}
+                          placeholder="#00ff88"
+                          pattern="^#[0-9A-Fa-f]{6}$"
+                          style={{ fontSize: '13px' }}
+                        />
+                      </div>
+                    </div>
+                    
+                    <div style={{ marginTop: '12px' }}>
+                      <p style={{ fontSize: '12px', color: '#a0a0b0', marginBottom: '8px' }}>
+                        Pilih warna cepat:
+                      </p>
+                      <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
+                        {['#00ff88', '#00d4ff', '#ff6b6b', '#ffe66d', '#a78bfa', '#fb7185', '#34d399', '#60a5fa'].map((color) => (
+                          <button
+                            key={color}
+                            type="button"
+                            onClick={() => setNewCategoryColor(color)}
+                            style={{
+                              width: '24px',
+                              height: '24px',
+                              borderRadius: '4px',
+                              background: color,
+                              border: newCategoryColor === color ? '2px solid #fff' : '1px solid var(--border-color)',
+                              cursor: 'pointer',
+                              transition: 'all 0.2s ease',
+                            }}
+                            title={color}
+                          />
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+                
+                <div style={{ display: 'flex', gap: '12px', marginTop: '24px' }}>
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    onClick={() => {
+                      setShowCategoryModal(false);
+                      setNewCategoryName('');
+                      setNewCategoryColor('#00ff88');
+                    }}
+                    style={{ flex: 1 }}
+                  >
+                    Batal
+                  </button>
+                  <button type="submit" className="btn btn-primary" style={{ flex: 1 }}>
+                    Simpan
+                  </button>
+                </div>
+              </form>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* Create Table Modal */}
+      <AnimatePresence>
+        {showCreateTableModal && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            style={{
+              position: 'fixed',
+              top: 0,
+              left: 0,
+              right: 0,
+              bottom: 0,
+              background: 'rgba(0, 0, 0, 0.8)',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              zIndex: 1000,
+              padding: '20px',
+            }}
+            onClick={() => setShowCreateTableModal(false)}
+          >
+            <motion.div
+              initial={{ scale: 0.9, opacity: 0 }}
+              animate={{ scale: 1, opacity: 1 }}
+              exit={{ scale: 0.9, opacity: 0 }}
+              className="card"
+              style={{ maxWidth: '400px', width: '100%' }}
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '20px' }}>
+                <h2 style={{ fontSize: '20px', fontWeight: 700 }}>Tambah Meja Baru</h2>
+                <button
+                  className="btn btn-secondary"
+                  onClick={() => setShowCreateTableModal(false)}
+                  style={{ padding: '8px', minWidth: 'auto' }}
+                >
+                  <X size={20} />
+                </button>
+              </div>
+
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
+                <div>
+                  <label style={{ display: 'block', marginBottom: '8px', fontSize: '14px', fontWeight: 500 }}>
+                    Nomor Meja *
+                  </label>
+                  <input
+                    type="text"
+                    className="input"
+                    value={newTableNumber}
+                    onChange={(e) => setNewTableNumber(e.target.value)}
+                    placeholder="1, A1, VIP-1, dll"
+                    autoFocus
+                  />
+                </div>
+                <div>
+                  <label style={{ display: 'block', marginBottom: '8px', fontSize: '14px', fontWeight: 500 }}>
+                    Kapasitas *
+                  </label>
+                  <input
+                    type="number"
+                    className="input"
+                    value={newTableCapacity}
+                    onChange={(e) => setNewTableCapacity(parseInt(e.target.value) || 4)}
+                    min="1"
+                    max="20"
+                  />
+                </div>
+              </div>
+
+              <div style={{ display: 'flex', gap: '12px', marginTop: '20px' }}>
+                <button
+                  className="btn btn-secondary"
+                  onClick={() => setShowCreateTableModal(false)}
+                  style={{ flex: 1 }}
+                >
+                  Batal
+                </button>
+                <button
+                  className="btn btn-primary"
+                  onClick={handleCreateTable}
+                  style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '8px' }}
+                >
+                  <Plus size={16} />
+                  Tambah
+                </button>
+              </div>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* Floating Cart Button - Mobile Only */}
+      {!isDesktop && cart.length > 0 && (
+        <motion.button
+          initial={{ scale: 0, opacity: 0 }}
+          animate={{ scale: 1, opacity: 1 }}
+          exit={{ scale: 0, opacity: 0 }}
+          whileTap={{ scale: 0.9 }}
+          onClick={scrollToCart}
+          style={{
+            position: 'fixed',
+            bottom: '24px',
+            right: '24px',
+            width: '64px',
+            height: '64px',
+            borderRadius: '50%',
+            background: 'linear-gradient(135deg, #00ff88, #00d4ff)',
+            border: 'none',
+            boxShadow: '0 8px 24px rgba(0, 255, 136, 0.4)',
+            display: 'flex',
+            flexDirection: 'column',
+            alignItems: 'center',
+            justifyContent: 'center',
+            cursor: 'pointer',
+            zIndex: 999,
+            color: '#000',
+          }}
+          aria-label="Scroll to cart"
+        >
+          <ShoppingBag size={24} strokeWidth={2.5} />
+          <span
+            style={{
+              position: 'absolute',
+              top: '6px',
+              right: '6px',
+              background: '#ff6b6b',
+              color: '#fff',
+              borderRadius: '50%',
+              width: '22px',
+              height: '22px',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              fontSize: '11px',
+              fontWeight: 700,
+              border: '2px solid #000',
+            }}
+          >
+            {cart.reduce((sum, item) => sum + item.quantity, 0)}
+          </span>
+        </motion.button>
+      )}
     </div>
   );
 }
@@ -2114,163 +2706,3 @@ function generatePDFContent(order: any, settings: any) {
   lines.push('='.repeat(60));
   return lines.join('\n');
 }
-
-// Print to Bluetooth printer - support both BLE and Classic Bluetooth
-async function printToBluetoothPrinter(order: any, settings: any, notify?: NotifyHandler) {
-  // Generate receipt in ESC/POS format
-  const receiptContent = generateReceiptContentPOS80(order, settings);
-  
-  // Try Web Bluetooth API first (BLE)
-  if ('bluetooth' in navigator) {
-    try {
-      await printViaWebBluetooth(receiptContent, notify);
-      return;
-    } catch (error: any) {
-      console.log('Web Bluetooth (BLE) failed, trying Classic Bluetooth:', error);
-      // Continue to Classic Bluetooth fallback
-    }
-  }
-  
-  // Try Classic Bluetooth via Android Intent
-  if (typeof window !== 'undefined' && (window as any).Capacitor) {
-    try {
-      await printViaClassicBluetooth(receiptContent, notify);
-      return;
-    } catch (error: any) {
-      console.log('Classic Bluetooth failed:', error);
-      // Continue to share fallback
-    }
-  }
-  
-  // Fallback: Share to printer app
-  try {
-    await shareToPrinterApp(receiptContent, order.id);
-    return;
-  } catch (error: any) {
-    throw new Error('Gagal print ke Bluetooth. Pastikan printer sudah di-pair atau gunakan aplikasi printer thermal.');
-  }
-}
-
-// Print via Web Bluetooth API (BLE)
-async function printViaWebBluetooth(receiptContent: string, notify?: NotifyHandler) {
-  if (!('bluetooth' in navigator)) {
-    throw new Error('Web Bluetooth tidak tersedia');
-  }
-
-  try {
-    // Request Bluetooth device (printer thermal usually uses Serial Port Profile)
-    const device = await (navigator as any).bluetooth.requestDevice({
-      filters: [
-        { services: ['00001101-0000-1000-8000-00805f9b34fb'] }, // Serial Port Profile (SPP)
-      ],
-      optionalServices: ['00001101-0000-1000-8000-00805f9b34fb'],
-    });
-
-    console.log('Connected to:', device.name);
-
-    // Connect to GATT server
-    const server = await device.gatt.connect();
-    
-    // Get Serial Port service
-    const service = await server.getPrimaryService('00001101-0000-1000-8000-00805f9b34fb');
-    
-    // Get characteristic for writing
-    const characteristic = await service.getCharacteristic('00001101-0000-1000-8000-00805f9b34fb');
-    
-    // Convert to Uint8Array
-    const encoder = new TextEncoder();
-    const data = encoder.encode(receiptContent);
-    
-    // Send data in chunks (max 20 bytes per write for BLE)
-    const chunkSize = 20;
-    for (let i = 0; i < data.length; i += chunkSize) {
-      const chunk = data.slice(i, i + chunkSize);
-      await characteristic.writeValue(chunk);
-    }
-    
-    // Disconnect
-    device.gatt.disconnect();
-    
-    notify?.({
-      type: 'success',
-      title: 'Struk Dikirim',
-      message: 'Struk berhasil dikirim ke printer Bluetooth (BLE).',
-    });
-  } catch (error: any) {
-    if (error.name === 'NotFoundError') {
-      throw new Error('Printer Bluetooth tidak ditemukan. Pastikan printer sudah di-pair dan aktif.');
-    } else if (error.name === 'SecurityError') {
-      throw new Error('Izin Bluetooth diperlukan. Silakan aktifkan Bluetooth dan coba lagi.');
-    } else if (error.name === 'NetworkError') {
-      throw new Error('Gagal terhubung ke printer. Pastikan printer dalam jangkauan.');
-    } else {
-      throw error;
-    }
-  }
-}
-
-// Print via Classic Bluetooth (Android Intent)
-async function printViaClassicBluetooth(receiptContent: string, notify?: NotifyHandler) {
-  const Capacitor = (window as any).Capacitor;
-  if (!Capacitor || !Capacitor.Plugins) {
-    throw new Error('Capacitor tidak tersedia');
-  }
-
-  try {
-    // Try to use Android Intent to send to printer
-    // This will open printer selection dialog
-    const { App } = Capacitor.Plugins;
-    if (App && App.openUrl) {
-      // Create intent to send data to printer apps
-      const intent = `intent://print#Intent;action=android.intent.action.SEND;type=text/plain;S.android.intent.extra.TEXT=${encodeURIComponent(receiptContent)};end`;
-      await App.openUrl({ url: intent });
-      notify?.({
-        type: 'info',
-        title: 'Pilih Aplikasi Printer',
-        message: 'Pilih aplikasi printer favorit untuk nge-print struk ya.',
-      });
-      return;
-    }
-    
-    throw new Error('Classic Bluetooth tidak tersedia');
-  } catch (error: any) {
-    throw error;
-  }
-}
-
-// Share to printer app as fallback
-async function shareToPrinterApp(receiptContent: string, orderId: string) {
-  if (navigator.share && navigator.canShare) {
-    try {
-      // Create file for sharing
-      const blob = new Blob([receiptContent], { type: 'text/plain' });
-      const file = new File([blob], `struk-thermal-${orderId}.txt`, { type: 'text/plain' });
-      
-      if (navigator.canShare({ files: [file] })) {
-        await navigator.share({
-          title: 'Struk Thermal Printer',
-          text: 'Struk untuk printer thermal Bluetooth',
-          files: [file],
-        });
-        return;
-      }
-    } catch (error: any) {
-      if (error.name !== 'AbortError') {
-        throw error;
-      }
-    }
-  }
-  
-  // Final fallback: download file
-  const blob = new Blob([receiptContent], { type: 'text/plain' });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = `struk-thermal-${orderId}.txt`;
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
-  URL.revokeObjectURL(url);
-  throw new Error('File telah diunduh. Buka dengan aplikasi printer thermal untuk print.');
-}
-

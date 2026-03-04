@@ -1,12 +1,43 @@
 export type StorageType = 'local' | 'redis';
 
+// ========== BRANCH & MULTI-DEVICE ==========
+export interface Branch {
+  id: string;
+  name: string;
+  location: string;
+  code: string; // Unique identifier for QR/setup
+  ownerId: string;
+  managers: string[]; // user IDs with management access
+  createdAt: string;
+  updatedAt?: string;
+}
+
+export interface SyncEvent {
+  id: string;
+  type: 'create' | 'update' | 'delete';
+  entity: 'product' | 'order' | 'inventory' | 'user' | 'category' | 'table';
+  branchId: string;
+  entityId: string;
+  timestamp: number;
+  userId: string;
+  userName?: string;
+  data?: any; // Full entity data if needed
+}
+
+// ========== USERS & PERMISSIONS ==========
 export interface User {
   id: string;
   username: string;
+  name?: string; // Nama lengkap
   email: string;
+  phone?: string; // Nomor telepon
   password?: string; // Password untuk login
-  role: string; // Bisa custom role atau 'admin' | 'cashier' | 'manager'
+  role: string; // 'admin' | 'cashier' | 'manager' | 'owner'
   permissions?: string[]; // Array of menu paths yang bisa diakses
+  branchId?: string; // Branch yang user assign ke (optional, default: all branches)
+  licenseCode?: string; // License code untuk owner (hanya diisi jika role === 'owner')
+  licenseStatus?: 'trial' | 'active' | 'expired' | 'revoked'; // License status per owner
+  licenseExpiresAt?: string; // License expiry date per owner
   createdAt: string;
   isActive: boolean;
 }
@@ -20,6 +51,7 @@ export interface Product {
   image?: string;
   stock: number;
   barcode?: string;
+  branchId?: string; // Branch yang product miliknya (optional, default: all branches)
   createdAt: string;
   updatedAt: string;
 }
@@ -51,6 +83,7 @@ export interface Order {
   userName: string;
   tableId?: string;
   tableNumber?: string;
+  branchId?: string; // Branch yang order miliknya (optional, default: current branch)
   status: 'pending' | 'completed' | 'cancelled';
   paymentMethod: 'cash' | 'card' | 'debit' | 'qris' | 'digital';
   paymentReference?: string; // Reference code untuk kartu, debit, QRIS, dll
@@ -115,6 +148,7 @@ export interface ActivityLog {
   description: string;
   userId?: string;
   userName?: string;
+  branchId?: string; // Branch yang melakukan aksi (for multi-branch isolation)
   details?: {
     orderId?: string;
     orderTotal?: number;

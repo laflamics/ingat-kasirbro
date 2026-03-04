@@ -1,10 +1,10 @@
 apply plugin: 'com.android.application'
 
 android {
-    namespace "com.noxtiz.pos"
+    namespace "com.catatanharianku.pos"
     compileSdk rootProject.ext.compileSdkVersion
     defaultConfig {
-        applicationId "com.noxtiz.pos"
+        applicationId "com.catatanharianku.pos"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
         versionCode 1
@@ -22,12 +22,10 @@ android {
     }
     signingConfigs {
         release {
-            // Untuk testing, kita pakai debug keystore dulu
-            // Kalau mau production, buat keystore sendiri dan simpan di android/app/
-            storeFile file(System.getProperty("user.home") + "/.android/debug.keystore")
-            storePassword "android"
-            keyAlias "androiddebugkey"
-            keyPassword "android"
+            storeFile file('/home/zelwar/my-release-key.keystore')
+            storePassword 'Depa0404'
+            keyAlias 'my-key-alias'
+            keyPassword 'Depa0404'
         }
     }
     buildTypes {
@@ -55,6 +53,7 @@ dependencies {
     androidTestImplementation "androidx.test.ext:junit:$androidxJunitVersion"
     androidTestImplementation "androidx.test.espresso:espresso-core:$androidxEspressoCoreVersion"
     implementation project(':capacitor-cordova-android-plugins')
+    implementation 'com.github.DantSu:ESCPOS-ThermalPrinter-Android:3.3.0'
 }
 
 apply from: 'capacitor.build.gradle'
@@ -67,3 +66,4 @@ try {
 } catch(Exception e) {
     logger.info("google-services.json not found, google-services plugin not applied. Push Notifications won't work")
 }
+

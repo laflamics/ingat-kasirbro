@@ -6,15 +6,19 @@ import type { LicensePlanType } from '@/types';
  * File ini mengakses Redis License Server GLOBAL yang lo siapin (Upstash),
  * BUKAN Redis masing-masing user yang mereka input di Settings.
  * 
+ * ⚠️ PENTING: Global Redis ini TIDAK dipakai untuk AUTH, hanya untuk TRACKING & LICENSE MANAGEMENT
+ * 
  * Redis License Server (Global):
  * - Key: license:email, user_account:deviceId, license_log:email
  * - Dipakai untuk: License management, tracking user, aktivasi
  * - Diakses via: VITE_UPSTASH_REDIS_REST_URL (env global)
+ * - SELALU di-write saat sign up/login, tidak peduli storage type apa (local atau redis)
  * 
  * Redis User (Masing-masing klien):
  * - Key: users, products, orders, settings, dll
- * - Dipakai untuk: Data POS mereka
+ * - Dipakai untuk: Data POS mereka (termasuk AUTH)
  * - Diakses via: URL/token yang user input di Settings
+ * - Data masuk otomatis saat storage type = redis, atau saat manual sync dari local
  */
 
 const UPSTASH_URL =
@@ -100,7 +104,10 @@ export type LicenseRecord = {
   ownerName?: string;
   ownerEmail?: string;
   ownerPhone?: string;
+  ownerAddress?: string; // Address for affiliate tracking
+  ownerCity?: string; // City for affiliate tracking
   softwareName?: string;
+  affiliateCode?: string; // Kode affiliate untuk tracking referral
   staff?: Array<{
     userId: string;
     role: string;
@@ -115,6 +122,23 @@ const buildLogKey = (code: string) => `license_log:${code}`;
 
 export const saveLicenseRecord = async (record: LicenseRecord) => {
   await executeCommand('SET', buildKey(record.code), JSON.stringify(record));
+  
+  // Update affiliate code record if license has affiliate code
+  if (record.affiliateCode) {
+    // Combine address and city for full address
+    const fullAddress = [record.ownerAddress, record.ownerCity]
+      .filter(Boolean)
+      .join(', ');
+    
+    await updateAffiliateCodeRecord(
+      record.affiliateCode, 
+      record.code,
+      record.type, // License type
+      record.status, // License status
+      record.outletName,
+      fullAddress || undefined
+    );
+  }
 };
 
 export const fetchLicenseRecord = async (
@@ -161,21 +185,86 @@ export type UserAccountRecord = {
   totalLogins: number;
 };
 
-const buildUserKey = (deviceId: string) => `user_account:${deviceId}`;
+const buildUserKey = (email: string) => `user_account:${email.toLowerCase()}`;
+const buildAffiliateKey = (code: string) => `noxtiz_affiliate_code:${code.toUpperCase()}`;
 
 export const saveUserAccountRecord = async (record: UserAccountRecord) => {
-  await executeCommand('SET', buildUserKey(record.deviceId), JSON.stringify(record));
+  await executeCommand('SET', buildUserKey(record.ownerEmail!), JSON.stringify(record));
 };
 
 export const fetchUserAccountRecord = async (
-  deviceId: string
+  email: string
 ): Promise<UserAccountRecord | null> => {
-  const raw = await executeCommand('GET', buildUserKey(deviceId));
+  const raw = await executeCommand('GET', buildUserKey(email));
   if (!raw) return null;
   try {
     return JSON.parse(raw) as UserAccountRecord;
   } catch {
     return null;
+  }
+};
+
+// Affiliate code record type
+export type AffiliateCodeRecord = {
+  code: string;
+  affiliateEmail?: string;
+  license: string; // License code (email user)
+  licenseType?: string; // trial | weekly | monthly | yearly | lifetime
+  licenseStatus?: string; // trial | active | expired | revoked
+  outletName?: string; // Nama toko
+  address?: string; // Alamat user saat daftar
+  usedCount: number;
+  createdAt: string;
+  expiresAt?: string;
+  active: boolean;
+};
+
+// Update affiliate code record with new license
+export const updateAffiliateCodeRecord = async (
+  affiliateCode: string,
+  licenseCode: string,
+  licenseType?: string,
+  licenseStatus?: string,
+  outletName?: string,
+  address?: string
+) => {
+  const key = buildAffiliateKey(affiliateCode);
+  
+  try {
+    // Get existing record
+    const raw = await executeCommand('GET', key);
+    let record: AffiliateCodeRecord;
+    
+    if (raw) {
+      // Update existing
+      record = JSON.parse(raw) as AffiliateCodeRecord;
+      record.license = licenseCode;
+      record.licenseType = licenseType;
+      record.licenseStatus = licenseStatus;
+      record.outletName = outletName;
+      record.address = address;
+      record.usedCount++;
+    } else {
+      // Create new
+      record = {
+        code: affiliateCode.toUpperCase(),
+        license: licenseCode,
+        licenseType,
+        licenseStatus,
+        outletName,
+        address,
+        usedCount: 1,
+        createdAt: new Date().toISOString(),
+        active: true,
+      };
+    }
+    
+    // Save back
+    await executeCommand('SET', key, JSON.stringify(record));
+    console.log(`[licenseStore] Updated affiliate code ${affiliateCode} with license ${licenseCode}`);
+  } catch (error) {
+    console.warn(`[licenseStore] Failed to update affiliate code ${affiliateCode}:`, error);
+    // Don't throw - affiliate tracking is optional
   }
 };
 
@@ -188,6 +277,9 @@ export const syncUserLicenseToUpstash = async (payload: {
   ownerName?: string;
   ownerPhone?: string;
   ownerEmail?: string;
+  ownerAddress?: string; // Address for affiliate tracking
+  ownerCity?: string; // City for affiliate tracking
+  affiliateCode?: string; // Kode affiliate untuk tracking
   staff: Array<{
     userId: string;
     role: string;
@@ -201,7 +293,7 @@ export const syncUserLicenseToUpstash = async (payload: {
 }) => {
   try {
     // 1. Baca dulu dari Redis
-    const existing = await fetchUserAccountRecord(payload.deviceId);
+    const existing = await fetchUserAccountRecord(payload.ownerEmail!);
     const now = new Date().toISOString();
     
     // 2. Kalau ga ada di Redis → write otomatis (trial 7 hari)
@@ -231,7 +323,10 @@ export const syncUserLicenseToUpstash = async (payload: {
         ownerName: payload.ownerName,
         ownerEmail: payload.ownerEmail,
         ownerPhone: payload.ownerPhone,
-        softwareName: 'Noxtiz Culinary Lab',
+        ownerAddress: payload.ownerAddress,
+        ownerCity: payload.ownerCity,
+        softwareName: 'Ingat Kasir',
+        affiliateCode: payload.affiliateCode, // Track affiliate code
         staff: payload.staff,
       };
       
@@ -245,7 +340,7 @@ export const syncUserLicenseToUpstash = async (payload: {
         ownerName: payload.ownerName,
         ownerPhone: payload.ownerPhone,
         ownerEmail: payload.ownerEmail,
-        softwareName: 'Noxtiz Culinary Lab',
+        softwareName: 'Ingat Kasir',
         staff: payload.staff,
         licenseCode: trialCode,
         licenseStatus: 'trial',
@@ -289,7 +384,7 @@ export const syncUserLicenseToUpstash = async (payload: {
       ownerName: payload.ownerName || existing.ownerName,
       ownerPhone: payload.ownerPhone || existing.ownerPhone,
       ownerEmail: payload.ownerEmail || existing.ownerEmail,
-      softwareName: 'Noxtiz Culinary Lab',
+      softwareName: 'Ingat Kasir',
       staff: payload.staff.length > 0 ? payload.staff : existing.staff,
       licenseCode: payload.licenseCode || existing.licenseCode,
       licenseStatus: payload.licenseStatus || existing.licenseStatus,

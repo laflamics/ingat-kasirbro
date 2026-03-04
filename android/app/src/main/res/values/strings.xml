@@ -1,7 +1,7 @@
 <?xml version='1.0' encoding='utf-8'?>
 <resources>
-    <string name="app_name">Noxtiz POS</string>
-    <string name="title_activity_main">Noxtiz POS</string>
-    <string name="package_name">com.noxtiz.pos</string>
-    <string name="custom_url_scheme">com.noxtiz.pos</string>
+    <string name="app_name">Ingat Kasir</string>
+    <string name="title_activity_main">Ingat Kasir</string>
+    <string name="package_name">com.catatanharianku.pos</string>
+    <string name="custom_url_scheme">com.catatanharianku.pos</string>
 </resources>

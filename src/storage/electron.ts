@@ -13,6 +13,9 @@ import type {
   StorageSnapshot,
   SnapshotImportOptions,
   SyncReport,
+  Branch,
+  Expense,
+  ExpenseCategory,
 } from '@/types';
 
 declare global {
@@ -59,28 +62,52 @@ declare global {
         createOrder: (order: Omit<Order, 'id' | 'createdAt'>) => Promise<Order>;
         updateOrder: (id: string, order: Partial<Order>) => Promise<Order>;
         deleteOrder: (id: string) => Promise<boolean>;
+        getBranches?: () => Promise<Branch[]>;
+        getBranch?: (id: string) => Promise<Branch | null>;
+        createBranch?: (branch: Omit<Branch, 'id' | 'createdAt'>) => Promise<Branch>;
+        updateBranch?: (id: string, branch: Partial<Branch>) => Promise<Branch>;
+        deleteBranch?: (id: string) => Promise<boolean>;
+        getUserBranches?: (userId: string) => Promise<Branch[]>;
         getSettings: () => Promise<AppSettings>;
         updateSettings: (settings: Partial<AppSettings>) => Promise<AppSettings>;
-        seedCoffeeShop: () => Promise<{ success: boolean; message: string }>;
-        getStockMovements: () => Promise<StockMovement[]>;
+        seedCoffeeShop: (branchId?: string) => Promise<{ success: boolean; message: string }>;
+        seedFashion: (branchId?: string) => Promise<{ success: boolean; message: string }>;
+        seedPetShop: (branchId?: string) => Promise<{ success: boolean; message: string }>;
+        seedToko: (branchId?: string) => Promise<{ success: boolean; message: string }>;
+        clearSeedData: () => Promise<{ success: boolean; message: string }>;
+        clearAllData: () => Promise<{ success: boolean; message: string }>;
+        getStockMovements: (branchId?: string) => Promise<StockMovement[]>;
         getStockMovement: (id: string) => Promise<StockMovement | null>;
         createStockMovement: (movement: Omit<StockMovement, 'id' | 'createdAt'>) => Promise<StockMovement>;
+        updateStockMovement?: (id: string, movement: Partial<StockMovement>) => Promise<StockMovement>;
+        deleteStockMovement?: (id: string) => Promise<boolean>;
         getStockMovementsByProduct: (productId: string) => Promise<StockMovement[]>;
         getStockMovementsByPeriod: (period: string) => Promise<StockMovement[]>;
         getInventoryReport: (period: string) => Promise<InventoryReport[]>;
         setOpeningStock: (productId: string, period: string, quantity: number) => Promise<void>;
-        getTables: () => Promise<Table[]>;
+        getTables: (branchId?: string) => Promise<Table[]>;
         getTable: (id: string) => Promise<Table | null>;
         createTable: (table: Omit<Table, 'id' | 'createdAt' | 'updatedAt'>) => Promise<Table>;
         updateTable: (id: string, table: Partial<Table>) => Promise<Table>;
         deleteTable: (id: string) => Promise<boolean>;
         getTableByNumber: (number: string) => Promise<Table | null>;
-        getActivityLogs: () => Promise<ActivityLog[]>;
+        getActivityLogs: (branchId?: string) => Promise<ActivityLog[]>;
         getActivityLog: (id: string) => Promise<ActivityLog | null>;
         createActivityLog: (log: Omit<ActivityLog, 'id' | 'createdAt'>) => Promise<ActivityLog>;
+        updateActivityLog?: (id: string, log: Partial<ActivityLog>) => Promise<ActivityLog>;
         getActivityLogsByCategory: (category: ActivityCategory) => Promise<ActivityLog[]>;
         getActivityLogsByDateRange: (startDate: string, endDate: string) => Promise<ActivityLog[]>;
         getActivityLogsByUser: (userId: string) => Promise<ActivityLog[]>;
+        
+        getExpenses?: (branchId?: string) => Promise<Expense[]>;
+        getExpense?: (id: string) => Promise<Expense | null>;
+        createExpense?: (expense: Omit<Expense, 'id' | 'createdAt'>) => Promise<Expense>;
+        updateExpense?: (id: string, expense: Partial<Expense>) => Promise<Expense>;
+        deleteExpense?: (id: string) => Promise<boolean>;
+        getExpensesByCategory?: (category: ExpenseCategory, branchId?: string) => Promise<Expense[]>;
+        getExpensesByDateRange?: (startDate: string, endDate: string, branchId?: string) => Promise<Expense[]>;
+        deleteExpensesByDateRange?: (startDate: string, endDate: string) => Promise<number>;
+        deleteAllExpenses?: () => Promise<number>;
         
         deleteOrdersByDateRange: (startDate: string, endDate: string) => Promise<number>;
         deleteStockMovementsByDateRange: (startDate: string, endDate: string) => Promise<number>;
@@ -191,6 +218,45 @@ export class ElectronStorage implements IStorage {
     return this.api.deleteOrder(id);
   }
 
+  // Branches
+  async getBranches(): Promise<Branch[]> {
+    return this.api.getBranches?.() || [];
+  }
+
+  async getBranch(id: string): Promise<Branch | null> {
+    return this.api.getBranch?.(id) || null;
+  }
+
+  async createBranch(branch: Omit<Branch, 'id' | 'createdAt'>): Promise<Branch> {
+    if (!this.api.createBranch) {
+      throw new Error('createBranch not available in Electron API');
+    }
+    return this.api.createBranch(branch);
+  }
+
+  async updateBranch(id: string, branch: Partial<Branch>): Promise<Branch> {
+    if (!this.api.updateBranch) {
+      throw new Error('updateBranch not available in Electron API');
+    }
+    return this.api.updateBranch(id, branch);
+  }
+
+  async deleteBranch(id: string): Promise<boolean> {
+    if (!this.api.deleteBranch) {
+      throw new Error('deleteBranch not available in Electron API');
+    }
+    return this.api.deleteBranch(id);
+  }
+
+  async getUserBranches(userId: string): Promise<Branch[]> {
+    if (!this.api.getUserBranches) {
+      // Fallback: get all branches and filter
+      const branches = await this.getBranches();
+      return branches.filter(b => b.ownerId === userId);
+    }
+    return this.api.getUserBranches(userId);
+  }
+
   // Settings
   async getSettings(): Promise<AppSettings> {
     return this.api.getSettings();
@@ -201,8 +267,8 @@ export class ElectronStorage implements IStorage {
   }
 
   // Stock Movements
-  async getStockMovements(): Promise<StockMovement[]> {
-    return this.api.getStockMovements();
+  async getStockMovements(branchId?: string): Promise<StockMovement[]> {
+    return this.api.getStockMovements?.(branchId) ?? [];
   }
 
   async getStockMovement(id: string): Promise<StockMovement | null> {
@@ -211,6 +277,14 @@ export class ElectronStorage implements IStorage {
 
   async createStockMovement(movement: Omit<StockMovement, 'id' | 'createdAt'>): Promise<StockMovement> {
     return this.api.createStockMovement(movement);
+  }
+
+  async updateStockMovement(id: string, movement: Partial<StockMovement>): Promise<StockMovement> {
+    return this.api.updateStockMovement?.(id, movement) ?? { id } as StockMovement;
+  }
+
+  async deleteStockMovement(id: string): Promise<boolean> {
+    return this.api.deleteStockMovement?.(id) ?? false;
   }
 
   async getStockMovementsByProduct(productId: string): Promise<StockMovement[]> {
@@ -231,8 +305,8 @@ export class ElectronStorage implements IStorage {
   }
 
   // Tables
-  async getTables(): Promise<Table[]> {
-    return this.api.getTables();
+  async getTables(branchId?: string): Promise<Table[]> {
+    return this.api.getTables?.(branchId) ?? [];
   }
 
   async getTable(id: string): Promise<Table | null> {
@@ -256,8 +330,8 @@ export class ElectronStorage implements IStorage {
   }
 
   // Activity Logs
-  async getActivityLogs(): Promise<ActivityLog[]> {
-    return this.api.getActivityLogs();
+  async getActivityLogs(branchId?: string): Promise<ActivityLog[]> {
+    return this.api.getActivityLogs?.(branchId) ?? [];
   }
 
   async getActivityLog(id: string): Promise<ActivityLog | null> {
@@ -266,6 +340,10 @@ export class ElectronStorage implements IStorage {
 
   async createActivityLog(log: Omit<ActivityLog, 'id' | 'createdAt'>): Promise<ActivityLog> {
     return this.api.createActivityLog(log);
+  }
+
+  async updateActivityLog(id: string, log: Partial<ActivityLog>): Promise<ActivityLog> {
+    return this.api.updateActivityLog?.(id, log) ?? { id } as ActivityLog;
   }
 
   async getActivityLogsByCategory(category: ActivityCategory): Promise<ActivityLog[]> {
@@ -305,6 +383,49 @@ export class ElectronStorage implements IStorage {
     return this.api.deleteAllActivityLogs();
   }
 
+  // Expenses
+  async getExpenses(branchId?: string): Promise<Expense[]> {
+    return this.api.getExpenses?.(branchId) || [];
+  }
+
+  async getExpense(id: string): Promise<Expense | null> {
+    return this.api.getExpense?.(id) || null;
+  }
+
+  async createExpense(expense: Omit<Expense, 'id' | 'createdAt'>): Promise<Expense> {
+    if (this.api.createExpense) {
+      return this.api.createExpense(expense);
+    }
+    throw new Error('Expense creation not available in Electron storage');
+  }
+
+  async updateExpense(id: string, expense: Partial<Expense>): Promise<Expense> {
+    if (this.api.updateExpense) {
+      return this.api.updateExpense(id, expense);
+    }
+    throw new Error('Expense update not available in Electron storage');
+  }
+
+  async deleteExpense(id: string): Promise<boolean> {
+    return this.api.deleteExpense?.(id) || false;
+  }
+
+  async getExpensesByCategory(category: ExpenseCategory, branchId?: string): Promise<Expense[]> {
+    return this.api.getExpensesByCategory?.(category, branchId) || [];
+  }
+
+  async getExpensesByDateRange(startDate: string, endDate: string, branchId?: string): Promise<Expense[]> {
+    return this.api.getExpensesByDateRange?.(startDate, endDate, branchId) || [];
+  }
+
+  async deleteExpensesByDateRange(startDate: string, endDate: string): Promise<number> {
+    return this.api.deleteExpensesByDateRange?.(startDate, endDate) || 0;
+  }
+
+  async deleteAllExpenses(): Promise<number> {
+    return this.api.deleteAllExpenses?.() || 0;
+  }
+
   async exportSnapshot(): Promise<StorageSnapshot> {
     return this.api.exportSnapshot();
   }
@@ -314,6 +435,54 @@ export class ElectronStorage implements IStorage {
     options?: SnapshotImportOptions
   ): Promise<SyncReport> {
     return this.api.importSnapshot(snapshot, options);
+  }
+
+  // Seed functions
+  async seedCoffeeShop(branchId?: string): Promise<{ success: boolean; message: string }> {
+    if (this.api.seedCoffeeShop) {
+      return this.api.seedCoffeeShop(branchId);
+    }
+    return { success: false, message: 'Seed function not available in Electron storage' };
+  }
+
+  async seedFashion(branchId?: string): Promise<{ success: boolean; message: string }> {
+    console.log('[ElectronStorage] seedFashion called, api available:', !!this.api.seedFashion);
+    if (this.api.seedFashion) {
+      return this.api.seedFashion(branchId);
+    }
+    return { success: false, message: 'Seed function not available. Please rebuild Electron app (npm run build:electron)' };
+  }
+
+  async seedPetShop(branchId?: string): Promise<{ success: boolean; message: string }> {
+    console.log('[ElectronStorage] seedPetShop called, api available:', !!this.api.seedPetShop);
+    if (this.api.seedPetShop) {
+      return this.api.seedPetShop(branchId);
+    }
+    return { success: false, message: 'Seed function not available. Please rebuild Electron app (npm run build:electron)' };
+  }
+
+  async seedToko(branchId?: string): Promise<{ success: boolean; message: string }> {
+    console.log('[ElectronStorage] seedToko called, api available:', !!this.api.seedToko);
+    if (this.api.seedToko) {
+      return this.api.seedToko(branchId);
+    }
+    return { success: false, message: 'Seed function not available. Please rebuild Electron app (npm run build:electron)' };
+  }
+
+  async clearSeedData(): Promise<{ success: boolean; message: string }> {
+    console.log('[ElectronStorage] clearSeedData called, api available:', !!this.api.clearSeedData);
+    if (this.api.clearSeedData) {
+      return this.api.clearSeedData();
+    }
+    return { success: false, message: 'Clear seed function not available. Please rebuild Electron app (npm run build:electron)' };
+  }
+
+  async clearAllData(): Promise<{ success: boolean; message: string }> {
+    console.log('[ElectronStorage] clearAllData called, api available:', !!this.api.clearAllData);
+    if (this.api.clearAllData) {
+      return this.api.clearAllData();
+    }
+    return { success: false, message: 'Clear all data function not available. Please rebuild Electron app (npm run build:electron)' };
   }
 }
 

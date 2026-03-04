@@ -74,6 +74,11 @@ contextBridge.exposeInMainWorld('electronAPI', {
     updateSettings: (settings: any) => ipcRenderer.invoke('storage:updateSettings', settings),
     
     seedCoffeeShop: () => ipcRenderer.invoke('storage:seedCoffeeShop'),
+    seedFashion: () => ipcRenderer.invoke('storage:seedFashion'),
+    seedPetShop: () => ipcRenderer.invoke('storage:seedPetShop'),
+    seedToko: () => ipcRenderer.invoke('storage:seedToko'),
+    clearSeedData: () => ipcRenderer.invoke('storage:clearSeedData'),
+    clearAllData: () => ipcRenderer.invoke('storage:clearAllData'),
     
     getStockMovements: () => ipcRenderer.invoke('storage:getStockMovements'),
     getStockMovement: (id: string) => ipcRenderer.invoke('storage:getStockMovement', id),

@@ -14,6 +14,9 @@ import type {
   StorageSnapshot,
   SnapshotImportOptions,
   SyncReport,
+  Branch,
+  Expense,
+  ExpenseCategory,
 } from '@/types';
 import {
   createEmptySyncReport,
@@ -40,10 +43,27 @@ export class RedisStorage implements IStorage {
   private redisToken: string;
 
   constructor(url: string, token: string) {
-    this.redisUrl = url;
+    // Clean URL if it has env var format
+    let cleanUrl = url;
+    
+    // If it's in format: UPSTASH_REDIS_REST_URL="https://..."
+    if (url.includes('UPSTASH_REDIS_REST_URL=')) {
+      const match = url.match(/UPSTASH_REDIS_REST_URL="([^"]+)"/);
+      if (match) {
+        cleanUrl = match[1];
+      } else {
+        // Try without quotes: UPSTASH_REDIS_REST_URL=https://...
+        const match2 = url.match(/UPSTASH_REDIS_REST_URL=([^\s]+)/);
+        if (match2) {
+          cleanUrl = match2[1];
+        }
+      }
+    }
+    
+    this.redisUrl = cleanUrl;
     this.redisToken = token;
     this.redis = new Redis({
-      url: url,
+      url: cleanUrl,
       token: token,
       enableAutoPipelining: false,
     });
@@ -58,41 +78,70 @@ export class RedisStorage implements IStorage {
       });
     }
 
-    // Test connection first by trying to get a key
-    try {
-      await this.redis.get('__connection_test__');
-      console.log('✅ Redis connection successful');
-    } catch (error) {
-      console.error('❌ Redis connection failed:', error);
-      throw new Error(`Gagal terhubung ke Redis: ${error instanceof Error ? error.message : 'Unknown error'}`);
+    // Test connection with retry logic
+    let lastError: Error | null = null;
+    const maxRetries = 3;
+    const retryDelays = [1000, 2000, 4000]; // exponential backoff
+
+    for (let attempt = 0; attempt < maxRetries; attempt++) {
+      try {
+        console.log(`[RedisStorage] Testing connection (attempt ${attempt + 1}/${maxRetries}) with URL:`, this.redisUrl);
+        await this.redis.get('__connection_test__');
+        console.log('✅ Redis connection successful');
+        lastError = null;
+        break;
+      } catch (error) {
+        lastError = error as Error;
+        console.error(`❌ Redis connection failed (attempt ${attempt + 1}):`, error);
+        
+        if (attempt < maxRetries - 1) {
+          const delay = retryDelays[attempt];
+          console.log(`[RedisStorage] Retrying in ${delay}ms...`);
+          await new Promise(resolve => setTimeout(resolve, delay));
+        }
+      }
+    }
+
+    if (lastError) {
+      const errorMsg = lastError instanceof Error ? lastError.message : 'Unknown error';
+      console.error('[RedisStorage] ❌ Failed to connect after retries:', errorMsg);
+      throw new Error(`Gagal terhubung ke Redis setelah ${maxRetries} percobaan: ${errorMsg}`);
     }
 
     // Check if users exist, if not create default admin
-    const users = await this.getUsers();
-    if (users.length === 0) {
-      const defaultAdmin: User = {
-        id: 'admin-1',
-        username: 'admin',
-        email: 'admin@noxtiz.com',
-        role: 'admin',
-        createdAt: new Date().toISOString(),
-        isActive: true,
-      };
-      await this.createUser(defaultAdmin);
+    try {
+      const users = await this.getUsers();
+      if (users.length === 0) {
+        const defaultAdmin: User = {
+          id: 'admin-1',
+          username: 'admin',
+          email: 'admin@noxtiz.com',
+          role: 'admin',
+          createdAt: new Date().toISOString(),
+          isActive: true,
+          ownerRedisUrl: undefined,
+          ownerRedisToken: undefined
+        };
+        await this.createUser(defaultAdmin);
+      }
+    } catch (error) {
+      console.error('[RedisStorage] Error initializing users:', error);
+      throw error;
     }
 
     // Initialize default categories
-    const categories = await this.getCategories();
-    if (categories.length === 0) {
-      const defaultCategories: Category[] = [
-        { id: 'cat-1', name: 'Makanan', color: '#FF6B6B' },
-        { id: 'cat-2', name: 'Minuman', color: '#4ECDC4' },
-        { id: 'cat-3', name: 'Dessert', color: '#FFE66D' },
-        { id: 'cat-4', name: 'Snack', color: '#95E1D3' },
-      ];
-      for (const cat of defaultCategories) {
-        await this.createCategory(cat);
+    try {
+      const categories = await this.getCategories();
+      if (categories.length === 0) {
+        const defaultCategories: Category[] = [
+        ];
+        for (const cat of defaultCategories) {
+          await this.createCategory(cat);
+        }
       }
+    } catch (error) {
+      console.error('[RedisStorage] Error initializing categories:', error);
+      throw error;
     }
   }
 
@@ -344,17 +393,28 @@ export class RedisStorage implements IStorage {
   }
 
   // Products
-  async getProducts(): Promise<Product[]> {
-    return this.getKey('products');
+  async getProducts(branchId?: string): Promise<Product[]> {
+    const allProducts = await this.getKey<Product>('products');
+    console.log('[REDIS] getProducts called with branchId:', branchId, 'total products:', allProducts.length);
+    if (!branchId) {
+      console.log('[REDIS] No branchId provided, returning all products');
+      return allProducts;
+    }
+    const filtered = allProducts.filter(p => p.branchId === branchId);
+    console.log('[REDIS] Filtered products for branch', branchId, ':', filtered.length);
+    return filtered;
   }
 
   async getProduct(id: string): Promise<Product | null> {
-    const products = await this.getProducts();
-    return products.find(p => p.id === id) || null;
+    const allProducts = await this.getKey<Product>('products');
+    return allProducts.find(p => p.id === id) || null;
   }
 
   async createProduct(product: Omit<Product, 'id' | 'createdAt' | 'updatedAt'>): Promise<Product> {
-    const products = await this.getProducts();
+    if (!product.branchId) {
+      throw new Error('[STORAGE] branchId wajib diisi untuk product');
+    }
+    const allProducts = await this.getKey<Product>('products');
     const now = new Date().toISOString();
     const newProduct: Product = {
       ...product,
@@ -362,97 +422,153 @@ export class RedisStorage implements IStorage {
       createdAt: now,
       updatedAt: now,
     };
-    await this.setKey('products', [...products, newProduct]);
+    await this.setKey<Product>('products', [...allProducts, newProduct]);
     return newProduct;
   }
 
   async updateProduct(id: string, product: Partial<Product>): Promise<Product> {
-    const products = await this.getProducts();
-    const index = products.findIndex(p => p.id === id);
+    const allProducts = await this.getKey<Product>('products');
+    const index = allProducts.findIndex(p => p.id === id);
     if (index === -1) throw new Error('Product not found');
-    products[index] = { ...products[index], ...product, updatedAt: new Date().toISOString() };
-    await this.setKey('products', products);
-    return products[index];
+    allProducts[index] = { ...allProducts[index], ...product, updatedAt: new Date().toISOString() };
+    await this.setKey<Product>('products', allProducts);
+    return allProducts[index];
   }
 
   async deleteProduct(id: string): Promise<boolean> {
-    const products = await this.getProducts();
-    const filtered = products.filter(p => p.id !== id);
-    await this.setKey('products', filtered);
+    const allProducts = await this.getKey<Product>('products');
+    const filtered = allProducts.filter(p => p.id !== id);
+    await this.setKey<Product>('products', filtered);
     return true;
   }
 
   // Categories
-  async getCategories(): Promise<Category[]> {
-    return this.getKey('categories');
+  async getCategories(branchId?: string): Promise<Category[]> {
+    const allCategories = await this.getKey<Category>('categories');
+    if (!branchId) {
+      return allCategories;
+    }
+    return allCategories.filter(c => c.branchId === branchId);
   }
 
   async getCategory(id: string): Promise<Category | null> {
-    const categories = await this.getCategories();
-    return categories.find(c => c.id === id) || null;
+    const allCategories = await this.getKey<Category>('categories');
+    return allCategories.find(c => c.id === id) || null;
   }
 
   async createCategory(category: Omit<Category, 'id'>): Promise<Category> {
-    const categories = await this.getCategories();
+    if (!category.branchId) {
+      throw new Error('[STORAGE] branchId wajib diisi untuk category');
+    }
+    const allCategories = await this.getKey<Category>('categories');
     const newCategory: Category = {
       ...category,
       id: `cat-${Date.now()}`,
     };
-    await this.setKey('categories', [...categories, newCategory]);
+    await this.setKey<Category>('categories', [...allCategories, newCategory]);
     return newCategory;
   }
 
   async updateCategory(id: string, category: Partial<Category>): Promise<Category> {
-    const categories = await this.getCategories();
-    const index = categories.findIndex(c => c.id === id);
+    const allCategories = await this.getKey<Category>('categories');
+    const index = allCategories.findIndex(c => c.id === id);
     if (index === -1) throw new Error('Category not found');
-    categories[index] = { ...categories[index], ...category };
-    await this.setKey('categories', categories);
-    return categories[index];
+    allCategories[index] = { ...allCategories[index], ...category };
+    await this.setKey<Category>('categories', allCategories);
+    return allCategories[index];
   }
 
   async deleteCategory(id: string): Promise<boolean> {
-    const categories = await this.getCategories();
-    const filtered = categories.filter(c => c.id !== id);
-    await this.setKey('categories', filtered);
+    const allCategories = await this.getKey<Category>('categories');
+    const filtered = allCategories.filter(c => c.id !== id);
+    await this.setKey<Category>('categories', filtered);
     return true;
   }
 
   // Orders
-  async getOrders(): Promise<Order[]> {
-    return this.getKey('orders');
+  async getOrders(branchId?: string): Promise<Order[]> {
+    const allOrders = await this.getKey<Order>('orders');
+    if (!branchId) {
+      return allOrders;
+    }
+    return allOrders.filter(o => o.branchId === branchId);
   }
 
   async getOrder(id: string): Promise<Order | null> {
-    const orders = await this.getOrders();
-    return orders.find(o => o.id === id) || null;
+    const allOrders = await this.getKey<Order>('orders');
+    return allOrders.find(o => o.id === id) || null;
   }
 
   async createOrder(order: Omit<Order, 'id' | 'createdAt'>): Promise<Order> {
-    const orders = await this.getOrders();
+    if (!order.branchId) {
+      throw new Error('[STORAGE] branchId wajib diisi untuk order');
+    }
+    const allOrders = await this.getKey<Order>('orders');
     const newOrder: Order = {
       ...order,
       id: `order-${Date.now()}`,
       createdAt: new Date().toISOString(),
     };
-    await this.setKey('orders', [...orders, newOrder]);
+    await this.setKey<Order>('orders', [...allOrders, newOrder]);
     return newOrder;
   }
 
   async updateOrder(id: string, order: Partial<Order>): Promise<Order> {
-    const orders = await this.getOrders();
-    const index = orders.findIndex(o => o.id === id);
+    const allOrders = await this.getKey<Order>('orders');
+    const index = allOrders.findIndex(o => o.id === id);
     if (index === -1) throw new Error('Order not found');
-    orders[index] = { ...orders[index], ...order };
-    await this.setKey('orders', orders);
-    return orders[index];
+    allOrders[index] = { ...allOrders[index], ...order };
+    await this.setKey<Order>('orders', allOrders);
+    return allOrders[index];
   }
 
   async deleteOrder(id: string): Promise<boolean> {
-    const orders = await this.getOrders();
-    const filtered = orders.filter(o => o.id !== id);
-    await this.setKey('orders', filtered);
+    const allOrders = await this.getKey<Order>('orders');
+    const filtered = allOrders.filter(o => o.id !== id);
+    await this.setKey<Order>('orders', filtered);
     return true;
+  }
+
+  // Branches
+  async getBranches(): Promise<Branch[]> {
+    return this.getKey<Branch>('branches');
+  }
+
+  async getBranch(id: string): Promise<Branch | null> {
+    const branches = await this.getBranches();
+    return branches.find(b => b.id === id) || null;
+  }
+
+  async createBranch(branch: Omit<Branch, 'id' | 'createdAt'>): Promise<Branch> {
+    const branches = await this.getBranches();
+    const newBranch: Branch = {
+      ...branch,
+      id: `branch-${Date.now()}`,
+      createdAt: new Date().toISOString(),
+    };
+    await this.setKey<Branch>('branches', [...branches, newBranch]);
+    return newBranch;
+  }
+
+  async updateBranch(id: string, branch: Partial<Branch>): Promise<Branch> {
+    const branches = await this.getBranches();
+    const index = branches.findIndex(b => b.id === id);
+    if (index === -1) throw new Error('Branch not found');
+    branches[index] = { ...branches[index], ...branch };
+    await this.setKey<Branch>('branches', branches);
+    return branches[index];
+  }
+
+  async deleteBranch(id: string): Promise<boolean> {
+    const branches = await this.getBranches();
+    const filtered = branches.filter(b => b.id !== id);
+    await this.setKey<Branch>('branches', filtered);
+    return true;
+  }
+
+  async getUserBranches(userId: string): Promise<Branch[]> {
+    const branches = await this.getBranches();
+    return branches.filter(b => b.ownerId === userId);
   }
 
   // Settings
@@ -464,7 +580,10 @@ export class RedisStorage implements IStorage {
         taxRate: settings.taxRate ?? 0.1,
         taxDisplayMode: settings.taxDisplayMode ?? 'include_hide',
         currency: settings.currency ?? 'IDR',
-        companyName: settings.companyName ?? 'Noxtiz Culinary Lab',
+        companyName: settings.companyName ?? 'Ingat Kasir',
+        storeName: settings.storeName ?? 'Toko Saya',
+        storeAddress: settings.storeAddress ?? '',
+        storePhone: settings.storePhone ?? '',
         voidPin: settings.voidPin ?? '',
         redisUrl: settings.redisUrl,
         redisToken: settings.redisToken,
@@ -488,7 +607,10 @@ export class RedisStorage implements IStorage {
       taxRate: 0.1,
       taxDisplayMode: 'include_hide',
       currency: 'IDR',
-      companyName: 'Noxtiz Culinary Lab',
+      companyName: 'Ingat Kasir',
+      storeName: 'Toko Saya',
+      storeAddress: '',
+      storePhone: '',
       voidPin: '',
     };
   }
@@ -506,8 +628,12 @@ export class RedisStorage implements IStorage {
   }
 
   // Stock Movements
-  async getStockMovements(): Promise<StockMovement[]> {
-    return this.getKey('stockMovements');
+  async getStockMovements(branchId?: string): Promise<StockMovement[]> {
+    const movements = await this.getKey<StockMovement>('stockMovements');
+    if (branchId) {
+      return movements.filter((m: any) => m.branchId === branchId);
+    }
+    return movements;
   }
 
   async getStockMovement(id: string): Promise<StockMovement | null> {
@@ -534,6 +660,25 @@ export class RedisStorage implements IStorage {
     }
 
     return newMovement;
+  }
+
+  async updateStockMovement(id: string, movement: Partial<StockMovement>): Promise<StockMovement> {
+    const movements = await this.getStockMovements();
+    const index = movements.findIndex((m) => m.id === id);
+    if (index === -1) throw new Error('Stock movement not found');
+    
+    const updated = { ...movements[index], ...movement };
+    movements[index] = updated;
+    await this.setKey('stockMovements', movements);
+    return updated;
+  }
+
+  async deleteStockMovement(id: string): Promise<boolean> {
+    const movements = await this.getStockMovements();
+    const filtered = movements.filter((m) => m.id !== id);
+    if (filtered.length === movements.length) return false;
+    await this.setKey('stockMovements', filtered);
+    return true;
   }
 
   async getStockMovementsByProduct(productId: string): Promise<StockMovement[]> {
@@ -600,6 +745,7 @@ export class RedisStorage implements IStorage {
       newStock: quantity,
       userId: 'system',
       userName: 'System',
+      branchId: product.branchId,
       createdAt: existingOpening?.createdAt || `${period}-01T00:00:00.000Z`,
       notes: 'Opening stock for period',
     };
@@ -614,8 +760,12 @@ export class RedisStorage implements IStorage {
   }
 
   // Tables
-  async getTables(): Promise<Table[]> {
-    return this.getKey('tables');
+  async getTables(branchId?: string): Promise<Table[]> {
+    const tables = await this.getKey<Table>('tables');
+    if (branchId) {
+      return tables.filter((t: any) => t.branchId === branchId);
+    }
+    return tables;
   }
 
   async getTable(id: string): Promise<Table | null> {
@@ -658,8 +808,12 @@ export class RedisStorage implements IStorage {
   }
 
   // Activity Logs
-  async getActivityLogs(): Promise<ActivityLog[]> {
-    return this.getKey('activityLogs');
+  async getActivityLogs(branchId?: string): Promise<ActivityLog[]> {
+    const logs = await this.getKey<ActivityLog>('activityLogs');
+    if (branchId) {
+      return logs.filter((l: any) => l.branchId === branchId);
+    }
+    return logs;
   }
 
   async getActivityLog(id: string): Promise<ActivityLog | null> {
@@ -678,6 +832,17 @@ export class RedisStorage implements IStorage {
     const updatedLogs = [...logs, newLog].slice(-10000);
     await this.setKey('activityLogs', updatedLogs);
     return newLog;
+  }
+
+  async updateActivityLog(id: string, log: Partial<ActivityLog>): Promise<ActivityLog> {
+    const logs = await this.getActivityLogs();
+    const index = logs.findIndex((l) => l.id === id);
+    if (index === -1) throw new Error('Activity log not found');
+    
+    const updated = { ...logs[index], ...log };
+    logs[index] = updated;
+    await this.setKey('activityLogs', logs);
+    return updated;
   }
 
   async getActivityLogsByCategory(category: ActivityCategory): Promise<ActivityLog[]> {
@@ -750,6 +915,77 @@ export class RedisStorage implements IStorage {
     return count;
   }
 
+  // Expenses
+  async getExpenses(branchId?: string): Promise<Expense[]> {
+    const expenses = await this.getKey<Expense>('expenses');
+    if (branchId) {
+      return expenses.filter((e: any) => e.branchId === branchId);
+    }
+    return expenses;
+  }
+
+  async getExpense(id: string): Promise<Expense | null> {
+    const expenses = await this.getExpenses();
+    return expenses.find((e) => e.id === id) || null;
+  }
+
+  async createExpense(expense: Omit<Expense, 'id' | 'createdAt'>): Promise<Expense> {
+    const expenses = await this.getExpenses();
+    const newExpense: Expense = {
+      ...expense,
+      id: `exp_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`,
+      createdAt: new Date().toISOString(),
+    };
+    await this.setKey('expenses', [...expenses, newExpense]);
+    return newExpense;
+  }
+
+  async updateExpense(id: string, expense: Partial<Expense>): Promise<Expense> {
+    const expenses = await this.getExpenses();
+    const index = expenses.findIndex((e) => e.id === id);
+    if (index === -1) throw new Error('Expense not found');
+    
+    const updated = { ...expenses[index], ...expense, updatedAt: new Date().toISOString() };
+    expenses[index] = updated;
+    await this.setKey('expenses', expenses);
+    return updated;
+  }
+
+  async deleteExpense(id: string): Promise<boolean> {
+    const expenses = await this.getExpenses();
+    const filtered = expenses.filter((e) => e.id !== id);
+    await this.setKey('expenses', filtered);
+    return filtered.length < expenses.length;
+  }
+
+  async getExpensesByCategory(category: ExpenseCategory, branchId?: string): Promise<Expense[]> {
+    const expenses = await this.getExpenses(branchId);
+    return expenses.filter((e) => e.category === category);
+  }
+
+  async getExpensesByDateRange(startDate: string, endDate: string, branchId?: string): Promise<Expense[]> {
+    const expenses = await this.getExpenses(branchId);
+    return expenses.filter((e) => e.createdAt >= startDate && e.createdAt <= endDate);
+  }
+
+  async deleteExpensesByDateRange(startDate: string, endDate: string): Promise<number> {
+    const expenses = await this.getExpenses();
+    const beforeCount = expenses.length;
+    const filtered = expenses.filter((e) => {
+      const expenseDate = new Date(e.createdAt).toISOString();
+      return expenseDate < startDate || expenseDate > `${endDate}T23:59:59.999Z`;
+    });
+    await this.setKey('expenses', filtered);
+    return beforeCount - filtered.length;
+  }
+
+  async deleteAllExpenses(): Promise<number> {
+    const expenses = await this.getExpenses();
+    const count = expenses.length;
+    await this.setKey('expenses', []);
+    return count;
+  }
+
   async exportSnapshot(): Promise<StorageSnapshot> {
     const [users, products, categories, orders, stockMovements, tables, activityLogs] = await Promise.all([
       this.getUsers(),
@@ -816,6 +1052,342 @@ export class RedisStorage implements IStorage {
     );
 
     return finalizeReport(report);
+  }
+
+  // Seed functions - delegate to LocalStorage implementation
+  async seedCoffeeShop(branchId?: string): Promise<{ success: boolean; message: string }> {
+    try {
+      if (!branchId) {
+        return { success: false, message: 'Branch ID diperlukan untuk seed data' };
+      }
+
+      console.log('[SEED] Starting coffee shop seed for branch:', branchId);
+
+      // Seed Categories with branchId
+      const existingCategories = await this.getCategories();
+      const newCategories: Category[] = [
+        { id: 'cat-makanan', name: 'Makanan', icon: '🍽️', color: '#FF6B35', branchId, costingPercentage: 30 },
+        { id: 'cat-minuman', name: 'Minuman', icon: '🥤', color: '#3D96F7', branchId, costingPercentage: 25 },
+        { id: 'cat-pastry', name: 'Pastry/Bakery', icon: '🥐', color: '#FFD700', branchId, costingPercentage: 35 },
+      ];
+
+      let categoriesAdded = 0;
+      for (const cat of newCategories) {
+        const exists = existingCategories.find(c => c.id === cat.id && c.branchId === branchId);
+        if (!exists) {
+          await this.createCategory(cat);
+          categoriesAdded++;
+        }
+      }
+
+      // Seed Products with branchId and images
+      const existingProducts = await this.getProducts();
+      const newProducts: Omit<Product, 'id' | 'createdAt' | 'updatedAt'>[] = [
+        // Hot Coffees
+        { name: 'Americano', description: 'Espresso dengan air panas', price: 25000, category: 'cat-minuman', stock: 100, barcode: 'COFFEE001', branchId, image: '/menuimage/americano.png' },
+        { name: 'Espresso', description: 'Kopi espresso murni', price: 20000, category: 'cat-minuman', stock: 150, barcode: 'COFFEE002', branchId, image: '/menuimage/expresso.jpeg' },
+        { name: 'Cappuccino', description: 'Espresso dengan steamed milk dan foam', price: 30000, category: 'cat-minuman', stock: 200, barcode: 'COFFEE004', branchId, image: '/menuimage/cappucino.jpeg' },
+        { name: 'Caffe Latte', description: 'Espresso dengan steamed milk', price: 32000, category: 'cat-minuman', stock: 180, barcode: 'COFFEE005', branchId, image: '/menuimage/cafelatte.jpeg' },
+        { name: 'Mocha', description: 'Espresso dengan coklat dan steamed milk', price: 35000, category: 'cat-minuman', stock: 160, barcode: 'COFFEE008', branchId, image: '/menuimage/mocachino.jpeg' },
+        { name: 'Flat White', description: 'Espresso dengan microfoam milk', price: 32000, category: 'cat-minuman', stock: 120, barcode: 'COFFEE009', branchId, image: '/menuimage/flatwhite.jpeg' },
+        { name: 'Macchiato', description: 'Espresso dengan sedikit milk foam', price: 28000, category: 'cat-minuman', stock: 110, barcode: 'COFFEE010', branchId, image: '/menuimage/machiato.jpeg' },
+        { name: 'Cold Brew', description: 'Kopi dingin premium', price: 30000, category: 'cat-minuman', stock: 90, barcode: 'COFFEE011', branchId, image: '/menuimage/coldbrew.jpeg' },
+        { name: 'Ice Americano', description: 'Americano dengan es', price: 28000, category: 'cat-minuman', stock: 100, barcode: 'COFFEE012', branchId, image: '/menuimage/iceamericano.jpeg' },
+        { name: 'Ice Latte', description: 'Latte dengan es', price: 30000, category: 'cat-minuman', stock: 95, barcode: 'COFFEE013', branchId, image: '/menuimage/icelatte.jpeg' },
+        { name: 'Frappuccino', description: 'Kopi dingin dengan whipped cream', price: 35000, category: 'cat-minuman', stock: 80, barcode: 'COFFEE014', branchId, image: '/menuimage/frapuchino.jpeg' },
+        { name: 'Vanilla Latte', description: 'Latte dengan vanilla', price: 33000, category: 'cat-minuman', stock: 85, barcode: 'COFFEE015', branchId, image: '/menuimage/vanillalatte.jpeg' },
+        { name: 'Caramel Latte', description: 'Latte dengan caramel', price: 34000, category: 'cat-minuman', stock: 88, barcode: 'COFFEE016', branchId, image: '/menuimage/caramellatte.jpeg' },
+        { name: 'Matcha Latte', description: 'Latte dengan matcha', price: 36000, category: 'cat-minuman', stock: 75, barcode: 'COFFEE017', branchId, image: '/menuimage/matchalatte.jpeg' },
+        // Pastry
+        { name: 'Croissant', description: 'Croissant klasik Prancis', price: 25000, category: 'cat-pastry', stock: 50, barcode: 'PASTRY001', branchId, image: '/menuimage/croisant.png' },
+        { name: 'Donut', description: 'Donut dengan berbagai topping', price: 15000, category: 'cat-pastry', stock: 80, barcode: 'PASTRY003', branchId, image: '/menuimage/dopio.png' },
+        { name: 'Cinnamon Roll', description: 'Roll dengan cinnamon', price: 22000, category: 'cat-pastry', stock: 60, barcode: 'PASTRY004', branchId, image: '/menuimage/chinnamonroll.png' },
+        { name: 'Danish', description: 'Danish pastry', price: 20000, category: 'cat-pastry', stock: 55, barcode: 'PASTRY005', branchId, image: '/menuimage/danish.png' },
+        { name: 'Eclairs', description: 'Eclairs dengan berbagai rasa', price: 18000, category: 'cat-pastry', stock: 45, barcode: 'PASTRY006', branchId, image: '/menuimage/eclairs.png' },
+        { name: 'Choux Pandan', description: 'Choux dengan pandan', price: 16000, category: 'cat-pastry', stock: 50, barcode: 'PASTRY007', branchId, image: '/menuimage/chouxpandan.png' },
+        { name: 'Palmier Pastry', description: 'Palmier dengan coconut sugar', price: 14000, category: 'cat-pastry', stock: 70, barcode: 'PASTRY008', branchId, image: '/menuimage/palmierpastrywithcoconutsugar.png' },
+        { name: 'Focaccia Basil', description: 'Focaccia dengan basil', price: 24000, category: 'cat-pastry', stock: 40, barcode: 'PASTRY009', branchId, image: '/menuimage/foccaciabasil.png' },
+        { name: 'Fruit Art', description: 'Pastry dengan buah segar', price: 28000, category: 'cat-pastry', stock: 35, barcode: 'PASTRY010', branchId, image: '/menuimage/fruitart.png' },
+        { name: 'Roti Abon Ayam Pedas', description: 'Roti dengan abon ayam pedas', price: 18000, category: 'cat-makanan', stock: 60, barcode: 'BREAD001', branchId, image: '/menuimage/rotiabonayampedas.png' },
+        { name: 'Roti Pisang Coklat Lumer', description: 'Roti dengan pisang dan coklat', price: 16000, category: 'cat-makanan', stock: 65, barcode: 'BREAD002', branchId, image: '/menuimage/rotipisangcoklatlumer.png' },
+        { name: 'Roti Sobek Gular Enkelapa', description: 'Roti sobek dengan gula dan kelapa', price: 15000, category: 'cat-makanan', stock: 70, barcode: 'BREAD003', branchId, image: '/menuimage/rotisobekgularenkelapa.png' },
+        { name: 'Sweet Casava Bread', description: 'Roti singkong manis', price: 17000, category: 'cat-makanan', stock: 55, barcode: 'BREAD004', branchId, image: '/menuimage/sweetcasavabread.png' },
+        { name: 'Tape Singkong Roti', description: 'Roti dengan tape singkong', price: 16000, category: 'cat-makanan', stock: 50, barcode: 'BREAD005', branchId, image: '/menuimage/tapesingkongroti.png' },
+        { name: 'Abon Sapiroti', description: 'Roti dengan abon sapi', price: 19000, category: 'cat-makanan', stock: 45, barcode: 'BREAD006', branchId, image: '/menuimage/abonsapiroti.png' },
+      ];
+
+      let productsAdded = 0;
+      for (const prod of newProducts) {
+        const exists = existingProducts.find(p => p.barcode === prod.barcode && p.branchId === branchId);
+        if (!exists) {
+          await this.createProduct(prod);
+          productsAdded++;
+        }
+      }
+
+      console.log('[SEED] ✅ Coffee shop seed completed:', { categoriesAdded, productsAdded });
+      return {
+        success: true,
+        message: `✅ Seed data berhasil! ${categoriesAdded} kategori dan ${productsAdded} produk ditambahkan ke branch ${branchId}.`,
+      };
+    } catch (error) {
+      console.error('[SEED] ❌ Coffee shop seed error:', error);
+      return {
+        success: false,
+        message: error instanceof Error ? error.message : 'Gagal seed data',
+      };
+    }
+  }
+
+  async seedFashion(branchId?: string): Promise<{ success: boolean; message: string }> {
+    try {
+      if (!branchId) {
+        return { success: false, message: 'Branch ID diperlukan untuk seed data' };
+      }
+
+      const existingCategories = await this.getCategories();
+      const newCategories: Category[] = [
+        { id: 'cat-fashion-1', name: 'Pakaian Pria', color: '#4A90E2', branchId },
+        { id: 'cat-fashion-2', name: 'Pakaian Wanita', color: '#E91E63', branchId },
+        { id: 'cat-fashion-3', name: 'Aksesoris', color: '#9C27B0', branchId },
+      ];
+
+      let categoriesAdded = 0;
+      for (const cat of newCategories) {
+        const exists = existingCategories.find(c => c.id === cat.id && c.branchId === branchId);
+        if (!exists) {
+          await this.createCategory(cat);
+          categoriesAdded++;
+        }
+      }
+
+      const existingProducts = await this.getProducts();
+      const newProducts: Omit<Product, 'id' | 'createdAt' | 'updatedAt'>[] = [
+        { name: 'Kemeja Formal', category: 'cat-fashion-1', price: 250000, stock: 20, barcode: 'FASH001', branchId },
+        { name: 'Celana Jeans', category: 'cat-fashion-1', price: 300000, stock: 15, barcode: 'FASH002', branchId },
+        { name: 'Dress Casual', category: 'cat-fashion-2', price: 320000, stock: 12, barcode: 'FASH006', branchId },
+        { name: 'Blouse Formal', category: 'cat-fashion-2', price: 200000, stock: 25, barcode: 'FASH007', branchId },
+        { name: 'Tas Selempang', category: 'cat-fashion-3', price: 180000, stock: 15, barcode: 'FASH011', branchId },
+        { name: 'Dompet Kulit', category: 'cat-fashion-3', price: 120000, stock: 25, barcode: 'FASH012', branchId },
+      ];
+
+      let productsAdded = 0;
+      for (const prod of newProducts) {
+        const exists = existingProducts.find(p => p.barcode === prod.barcode && p.branchId === branchId);
+        if (!exists) {
+          await this.createProduct(prod);
+          productsAdded++;
+        }
+      }
+
+      return {
+        success: true,
+        message: `✅ Seed fashion berhasil! ${categoriesAdded} kategori dan ${productsAdded} produk ditambahkan ke branch ${branchId}.`,
+      };
+    } catch (error) {
+      console.error('[SEED] Fashion seed error:', error);
+      return {
+        success: false,
+        message: error instanceof Error ? error.message : 'Gagal seed fashion data',
+      };
+    }
+  }
+
+  async seedPetShop(branchId?: string): Promise<{ success: boolean; message: string }> {
+    try {
+      if (!branchId) {
+        return { success: false, message: 'Branch ID diperlukan untuk seed data' };
+      }
+
+      const existingCategories = await this.getCategories();
+      const newCategories: Category[] = [
+        { id: 'cat-pet-1', name: 'Makanan Hewan', color: '#FF9800', branchId },
+        { id: 'cat-pet-2', name: 'Aksesoris Hewan', color: '#795548', branchId },
+        { id: 'cat-pet-3', name: 'Grooming', color: '#00BCD4', branchId },
+      ];
+
+      let categoriesAdded = 0;
+      for (const cat of newCategories) {
+        const exists = existingCategories.find(c => c.id === cat.id && c.branchId === branchId);
+        if (!exists) {
+          await this.createCategory(cat);
+          categoriesAdded++;
+        }
+      }
+
+      const existingProducts = await this.getProducts();
+      const newProducts: Omit<Product, 'id' | 'createdAt' | 'updatedAt'>[] = [
+        { name: 'Dog Food Premium 1kg', category: 'cat-pet-1', price: 85000, stock: 30, barcode: 'PET001', branchId },
+        { name: 'Cat Food Premium 1kg', category: 'cat-pet-1', price: 75000, stock: 35, barcode: 'PET002', branchId },
+        { name: 'Dog Collar', category: 'cat-pet-2', price: 45000, stock: 25, barcode: 'PET006', branchId },
+        { name: 'Cat Litter Box', category: 'cat-pet-2', price: 120000, stock: 15, barcode: 'PET007', branchId },
+        { name: 'Pet Shampoo', category: 'cat-pet-3', price: 45000, stock: 25, barcode: 'PET011', branchId },
+        { name: 'Nail Clipper', category: 'cat-pet-3', price: 35000, stock: 20, barcode: 'PET012', branchId },
+      ];
+
+      let productsAdded = 0;
+      for (const prod of newProducts) {
+        const exists = existingProducts.find(p => p.barcode === prod.barcode && p.branchId === branchId);
+        if (!exists) {
+          await this.createProduct(prod);
+          productsAdded++;
+        }
+      }
+
+      return {
+        success: true,
+        message: `✅ Seed pet shop berhasil! ${categoriesAdded} kategori dan ${productsAdded} produk ditambahkan ke branch ${branchId}.`,
+      };
+    } catch (error) {
+      console.error('[SEED] Pet shop seed error:', error);
+      return {
+        success: false,
+        message: error instanceof Error ? error.message : 'Gagal seed pet shop data',
+      };
+    }
+  }
+
+  async seedToko(branchId?: string): Promise<{ success: boolean; message: string }> {
+    try {
+      if (!branchId) {
+        return { success: false, message: 'Branch ID diperlukan untuk seed data' };
+      }
+
+      const existingCategories = await this.getCategories();
+      const newCategories: Category[] = [
+        { id: 'cat-toko-1', name: 'Makanan & Minuman', color: '#4CAF50', branchId },
+        { id: 'cat-toko-2', name: 'Minuman Kemasan', color: '#2196F3', branchId },
+        { id: 'cat-toko-3', name: 'Snack & Cemilan', color: '#FFC107', branchId },
+      ];
+
+      let categoriesAdded = 0;
+      for (const cat of newCategories) {
+        const exists = existingCategories.find(c => c.id === cat.id && c.branchId === branchId);
+        if (!exists) {
+          await this.createCategory(cat);
+          categoriesAdded++;
+        }
+      }
+
+      const existingProducts = await this.getProducts();
+      const newProducts: Omit<Product, 'id' | 'createdAt' | 'updatedAt'>[] = [
+        { name: 'Beras Premium 5kg', category: 'cat-toko-1', price: 75000, stock: 50, barcode: 'TOKO001', branchId },
+        { name: 'Minyak Goreng 2L', category: 'cat-toko-1', price: 35000, stock: 40, barcode: 'TOKO002', branchId },
+        { name: 'Air Mineral 600ml', category: 'cat-toko-2', price: 3000, stock: 100, barcode: 'TOKO006', branchId },
+        { name: 'Susu UHT 1L', category: 'cat-toko-2', price: 18000, stock: 40, barcode: 'TOKO008', branchId },
+        { name: 'Keripik Kentang', category: 'cat-toko-3', price: 10000, stock: 60, barcode: 'TOKO011', branchId },
+        { name: 'Biskuit Kaleng', category: 'cat-toko-3', price: 35000, stock: 25, barcode: 'TOKO012', branchId },
+      ];
+
+      let productsAdded = 0;
+      for (const prod of newProducts) {
+        const exists = existingProducts.find(p => p.barcode === prod.barcode && p.branchId === branchId);
+        if (!exists) {
+          await this.createProduct(prod);
+          productsAdded++;
+        }
+      }
+
+      return {
+        success: true,
+        message: `✅ Seed toko berhasil! ${categoriesAdded} kategori dan ${productsAdded} produk ditambahkan ke branch ${branchId}.`,
+      };
+    } catch (error) {
+      console.error('[SEED] Toko seed error:', error);
+      return {
+        success: false,
+        message: error instanceof Error ? error.message : 'Gagal seed toko data',
+      };
+    }
+  }
+
+  async clearSeedData(): Promise<{ success: boolean; message: string }> {
+    try {
+      // Get all products and categories
+      const products = await this.getProducts();
+      const categories = await this.getCategories();
+
+      // Define seed barcode prefixes
+      const seedPrefixes = ['CAFE', 'FASH', 'PET', 'TOKO', 'COFFEE', 'PASTRY', 'BREAD', 'SNACK', 'DESSERT'];
+      
+      // Define seed category names
+      const seedCategoryNames = [
+        'Coffee', 'Pastries', 'Breads',
+        'Pakaian Pria', 'Pakaian Wanita', 'Aksesoris',
+        'Makanan Hewan', 'Aksesoris Hewan', 'Grooming',
+        'Makanan & Minuman', 'Minuman Kemasan', 'Snack & Cemilan'
+      ];
+
+      // Filter products to delete (those with seed barcodes)
+      const productsToDelete = products.filter(p => 
+        p.barcode && seedPrefixes.some(prefix => p.barcode!.startsWith(prefix))
+      );
+
+      // Filter categories to delete (those with seed names)
+      const categoriesToDelete = categories.filter(c => 
+        seedCategoryNames.includes(c.name)
+      );
+
+      // Delete products
+      const remainingProducts = products.filter(p => !productsToDelete.includes(p));
+      await this.setKey('products', remainingProducts);
+
+      // Delete categories
+      const remainingCategories = categories.filter(c => !categoriesToDelete.includes(c));
+      await this.setKey('categories', remainingCategories);
+
+      const deletedCount = productsToDelete.length + categoriesToDelete.length;
+
+      return {
+        success: true,
+        message: `Berhasil menghapus ${deletedCount} item seed data (${productsToDelete.length} produk, ${categoriesToDelete.length} kategori)`
+      };
+    } catch (error) {
+      console.error('Clear seed error:', error);
+      return {
+        success: false,
+        message: error instanceof Error ? error.message : 'Gagal menghapus seed data'
+      };
+    }
+  }
+
+  async clearAllData(): Promise<{ success: boolean; message: string }> {
+    try {
+      const products = await this.getProducts();
+      const categories = await this.getCategories();
+      const orders = await this.getOrders();
+      const stockMovements = await this.getStockMovements();
+      const tables = await this.getTables();
+      const activityLogs = await this.getActivityLogs();
+
+      // Clear all data EXCEPT users
+      await this.setKey('products', []);
+      await this.setKey('categories', []);
+      await this.setKey('orders', []);
+      await this.setKey('stockMovements', []);
+      await this.setKey('tables', []);
+      await this.setKey('activityLogs', []);
+
+      const totalDeleted = products.length + categories.length + orders.length + 
+                          stockMovements.length + tables.length + activityLogs.length;
+
+      return {
+        success: true,
+        message: `Berhasil menghapus ${totalDeleted} item:\n` +
+                 `- ${products.length} produk\n` +
+                 `- ${categories.length} kategori\n` +
+                 `- ${orders.length} pesanan\n` +
+                 `- ${stockMovements.length} stock movements\n` +
+                 `- ${tables.length} meja\n` +
+                 `- ${activityLogs.length} activity logs`
+      };
+    } catch (error) {
+      console.error('Clear all data error:', error);
+      return {
+        success: false,
+        message: error instanceof Error ? error.message : 'Gagal menghapus semua data'
+      };
+    }
   }
 }
 

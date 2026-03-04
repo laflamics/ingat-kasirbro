@@ -7,7 +7,7 @@ import { useNotification } from '@/components/NotificationProvider';
 import LicenseCountdownBadge from '@/components/LicenseCountdownBadge';
 
 export default function ActivityLogs() {
-  const { storageType, settings } = useStore();
+  const { storageType, settings, currentUser, getUserBranches } = useStore();
   const { notify } = useNotification();
   const [logs, setLogs] = useState<ActivityLog[]>([]);
   const [filteredLogs, setFilteredLogs] = useState<ActivityLog[]>([]);
@@ -16,6 +16,7 @@ export default function ActivityLogs() {
   const [startDate, setStartDate] = useState('');
   const [endDate, setEndDate] = useState('');
   const [loading, setLoading] = useState(true);
+  const [userBranches, setUserBranches] = useState<any[]>([]);
   
   // Delete data modal state
   const [showDeleteModal, setShowDeleteModal] = useState(false);
@@ -50,9 +51,20 @@ export default function ActivityLogs() {
     return () => clearInterval(interval);
   }, []);
 
+  // Load branches assigned to current user
+  useEffect(() => {
+    const loadUserBranches = async () => {
+      if (currentUser?.role === 'owner' || currentUser?.role === 'admin' || currentUser?.role === 'manager') {
+        const branches = await getUserBranches(currentUser.id);
+        setUserBranches(branches);
+      }
+    };
+    loadUserBranches();
+  }, [currentUser, getUserBranches]);
+
   useEffect(() => {
     filterLogs();
-  }, [logs, selectedCategory, searchQuery, startDate, endDate]);
+  }, [logs, selectedCategory, searchQuery, startDate, endDate, userBranches]);
 
   const loadLogs = async () => {
     try {
@@ -79,6 +91,19 @@ export default function ActivityLogs() {
 
   const filterLogs = () => {
     let filtered = [...logs];
+
+    // Filter by branch/owner (isolation)
+    if (currentUser?.role === 'admin') {
+      // Admin sees all logs
+    } else if (currentUser?.role === 'owner' || currentUser?.role === 'manager') {
+      // Owner/Manager sees only logs from their branches
+      if (userBranches && userBranches.length > 0) {
+        filtered = filtered.filter((log) => {
+          // Show logs from own branches
+          return log.branchId === undefined || userBranches.some(b => b.id === log.branchId);
+        });
+      }
+    }
 
     // Filter by category
     if (selectedCategory !== 'all') {
@@ -797,12 +822,14 @@ export default function ActivityLogs() {
 
       // Log activity
       if (storage) {
+        const { currentBranch } = useStore.getState();
         await storage.createActivityLog({
           category: 'settings',
           action: 'delete_data',
           description: `Menghapus data dari ${deleteStorageType === 'local' ? 'Local Storage' : 'Upstash Redis'}`,
           userId: useStore.getState().currentUser?.id,
           userName: useStore.getState().currentUser?.username,
+          branchId: currentBranch || '',
           details: {
             storageType: deleteStorageType,
             dataTypes: deleteDataTypes,

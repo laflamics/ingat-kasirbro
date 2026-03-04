@@ -1,9 +1,9 @@
 export const getDeviceId = () => {
   if (typeof navigator === 'undefined') return 'server';
-  const stored = localStorage.getItem('noxtiz_device_id');
+  const stored = localStorage.getItem('catatan_harianku_device_id');
   if (stored) return stored;
   const id = crypto.randomUUID();
-  localStorage.setItem('noxtiz_device_id', id);
+  localStorage.setItem('catatan_harianku_device_id', id);
   return id;
 };
 

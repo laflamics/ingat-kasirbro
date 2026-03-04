@@ -5,11 +5,12 @@ import { TrendingUp, Package, ShoppingCart, DollarSign, BarChart3, Calendar, Pri
 import jsPDF from 'jspdf';
 import LicenseCountdownBadge from '@/components/LicenseCountdownBadge';
 import { useNotification } from '@/components/NotificationProvider';
+import { isPrintAvailable } from '@/lib/platformUtils';
 
 type PeriodFilter = 'today' | 'yesterday' | 'thisMonth' | 'custom';
 
 export default function Dashboard() {
-  const { orders, products, categories, loadOrders, loadProducts, loadCategories, currentUser, settings } = useStore();
+  const { orders, products, categories, loadOrders, loadProducts, loadCategories, currentUser, settings, currentBranch, branches, subscribeToDelta } = useStore();
   const { notify } = useNotification();
   const [periodFilter, setPeriodFilter] = useState<PeriodFilter>('today');
   const [customStartDate, setCustomStartDate] = useState('');
@@ -19,7 +20,23 @@ export default function Dashboard() {
     loadOrders();
     loadProducts();
     loadCategories();
-  }, [loadOrders, loadProducts, loadCategories]);
+
+    // Subscribe to order and product changes
+    const unsubscribeOrders = subscribeToDelta('order', () => {
+      console.log('[Dashboard] Order sync event received - reloading');
+      loadOrders();
+    });
+
+    const unsubscribeProducts = subscribeToDelta('product', () => {
+      console.log('[Dashboard] Product sync event received - reloading');
+      loadProducts();
+    });
+
+    return () => {
+      unsubscribeOrders();
+      unsubscribeProducts();
+    };
+  }, [loadOrders, loadProducts, loadCategories, subscribeToDelta]);
 
   // Filter orders based on selected period
   const filteredOrders = useMemo(() => {
@@ -351,7 +368,7 @@ export default function Dashboard() {
     }
   };
 
-  const handleSavePDF = () => {
+  const handleSavePDF = async () => {
     const doc = new jsPDF('portrait', 'mm', 'a4');
     const periodLabel = getPeriodLabel();
     const now = new Date();
@@ -658,11 +675,56 @@ export default function Dashboard() {
       );
     }
     
-    // Save PDF - compatible with Android
+    // Save PDF - compatible with Android using Capacitor Filesystem
     try {
       const periodLabelSafe = periodLabel.replace(/\s+/g, '-');
       const filename = `dashboard-report-${periodLabelSafe}-${new Date().toISOString().split('T')[0]}.pdf`;
-      doc.save(filename);
+      
+      // Check if running on native platform (Android/iOS)
+      const { Capacitor } = await import('@capacitor/core');
+      
+      if (Capacitor.isNativePlatform()) {
+        try {
+          const { Filesystem, Directory } = await import('@capacitor/filesystem');
+          
+          // Get PDF as base64
+          const pdfBase64 = doc.output('datauristring').split(',')[1];
+          
+          // Save to device
+          const result = await Filesystem.writeFile({
+            path: filename,
+            data: pdfBase64,
+            directory: Directory.Documents,
+          });
+          
+          notify({
+            type: 'success',
+            title: 'PDF Tersimpan',
+            message: `File disimpan di Documents/${filename}`,
+          });
+          
+          console.log('PDF saved to:', result.uri);
+        } catch (fsError) {
+          console.error('Filesystem error, falling back to download:', fsError);
+          // Fallback to browser download
+          doc.save(filename);
+          
+          notify({
+            type: 'success',
+            title: 'PDF Tersimpan',
+            message: 'PDF berhasil diunduh',
+          });
+        }
+      } else {
+        // Web browser - use normal save
+        doc.save(filename);
+        
+        notify({
+          type: 'success',
+          title: 'PDF Tersimpan',
+          message: 'PDF berhasil diunduh',
+        });
+      }
     } catch (error) {
       // Fallback: try to get PDF as blob and download
       try {
@@ -675,6 +737,12 @@ export default function Dashboard() {
         a.click();
         document.body.removeChild(a);
         URL.revokeObjectURL(url);
+        
+        notify({
+          type: 'success',
+          title: 'PDF Tersimpan',
+          message: 'PDF berhasil diunduh',
+        });
       } catch (e) {
         console.error('Error saving PDF:', e);
         notify({
@@ -709,17 +777,19 @@ export default function Dashboard() {
           </div>
           <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap', justifyContent: 'flex-end' }}>
             <LicenseCountdownBadge />
-            <button 
-              className="btn btn-secondary" 
-              onClick={handlePrint}
-              onTouchEnd={(e) => {
-                e.preventDefault();
-                handlePrint();
-              }}
-            >
-              <Printer size={18} />
-              Print
-            </button>
+            {isPrintAvailable() && (
+              <button 
+                className="btn btn-secondary" 
+                onClick={handlePrint}
+                onTouchEnd={(e) => {
+                  e.preventDefault();
+                  handlePrint();
+                }}
+              >
+                <Printer size={18} />
+                Print
+              </button>
+            )}
             <button 
               className="btn btn-secondary" 
               onClick={handleSavePDF}

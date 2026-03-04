@@ -1,75 +1,184 @@
 import { useEffect, useState } from 'react';
 import { useStore } from '@/store/useStore';
 import { motion, AnimatePresence } from 'framer-motion';
-import { Search, Filter, Calendar, X, Printer, Share2, Download, Mail, MessageCircle, Copy, FileText, Smartphone } from 'lucide-react';
+import { Search, Filter, Calendar, X, Printer, Share2, Download, Mail, MessageCircle, Copy, FileText, Smartphone, RotateCcw } from 'lucide-react';
 import type { Order } from '@/types';
 import { useNotification } from '@/components/NotificationProvider';
 import LicenseCountdownBadge from '@/components/LicenseCountdownBadge';
+import { isPrintAvailable } from '@/lib/platformUtils';
+import { printToBluetoothPrinter } from '@/lib/mobilePrint';
+import { isThermalPrinterSupported } from '@/lib/platformUtils';
+import { createAsyncTouchHandler } from '@/utils/touchHandler';
 
 export default function Orders() {
-  const { orders, loadOrders, settings } = useStore();
+  const { orders, loadOrders, settings, storage, currentUser, subscribeToDelta, currentBranch } = useStore();
   const { notify } = useNotification();
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<string>('all');
   const [dateFilter, setDateFilter] = useState('');
   const [showReceiptModal, setShowReceiptModal] = useState(false);
   
+  // Handle refund function
+  const handleRefund = async () => {
+    if (!selectedOrder || !refundReason.trim()) {
+      notify({ type: 'warning', message: 'Masukkan alasan refund' });
+      return;
+    }
+
+    try {
+      if (!storage || !currentUser) return;
+
+      // Update order status to refunded
+      await storage.updateOrder(selectedOrder.id, { 
+        status: 'refunded'
+      });
+
+      // Log refund activity
+      await storage.createActivityLog({
+        category: 'order',
+        action: 'order_refund',
+        description: `Refund order #${selectedOrder.id} - ${refundReason}`,
+        userId: currentUser.id,
+        userName: currentUser.username,
+        branchId: currentBranch || '',
+        details: {
+          orderId: selectedOrder.id,
+          refundAmount: selectedOrder.total,
+          refundReason: refundReason,
+          originalPaymentMethod: selectedOrder.paymentMethod,
+          items: selectedOrder.items.map(item => ({
+            productName: item.productName,
+            quantity: item.quantity,
+            price: item.price,
+          })),
+        },
+      });
+
+      // Create stock in movement (reverse the sale)
+      for (const item of selectedOrder.items) {
+        try {
+          await storage.createStockMovement({
+            productId: item.productId,
+            productName: item.productName,
+            type: 'in',
+            quantity: item.quantity,
+            previousStock: 0, // Will be updated by system
+            newStock: 0,
+            reason: 'Refund',
+            reference: selectedOrder.id,
+            userId: currentUser.id,
+            userName: currentUser.username,
+            branchId: currentBranch || '',
+            notes: `Refund dari order #${selectedOrder.id}: ${refundReason}`,
+          });
+        } catch (error) {
+          console.error('Failed to create stock movement for refund:', error);
+        }
+      }
+
+      notify({
+        type: 'success',
+        title: 'Refund Berhasil',
+        message: `Order #${selectedOrder.id} telah di-refund sebesar Rp ${selectedOrder.total.toLocaleString('id-ID')}`,
+      });
+
+      setShowRefundModal(false);
+      setRefundReason('');
+      setSelectedOrder(null);
+      await loadOrders();
+    } catch (error) {
+      console.error('Refund error:', error);
+      notify({
+        type: 'error',
+        title: 'Refund Gagal',
+        message: 'Terjadi kesalahan saat memproses refund',
+      });
+    }
+  };
+  
   // Helper function untuk handle print
-  const handlePrintOrder = () => {
+  const handlePrintOrder = async () => {
     if (!selectedOrder) return;
     // Check if print is available (may not work on mobile/Android)
     if (typeof window.print === 'function') {
       try {
         window.print();
       } catch (e) {
-        // Fallback: download as PDF text format
+        // Fallback: download as text file using Capacitor Filesystem
+        const { downloadText, getDownloadMessage } = await import('@/lib/fileDownload');
         const pdfContent = generatePDFContent(selectedOrder, settings);
-        const blob = new Blob([pdfContent], { type: 'text/plain' });
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = `struk-${selectedOrder.id}.pdf`;
-        document.body.appendChild(a);
-        a.click();
-        document.body.removeChild(a);
-        URL.revokeObjectURL(url);
+        const filename = `struk-${selectedOrder.id}.pdf`;
+        
+        const result = await downloadText(pdfContent, filename);
+        const message = getDownloadMessage(result, filename);
+        
+        notify({
+          type: message.type,
+          title: message.title,
+          message: message.message,
+        });
       }
     } else {
-      // Fallback for Android: download as PDF text format
+      // Fallback for Android: download as text file using Capacitor Filesystem
+      const { downloadText, getDownloadMessage } = await import('@/lib/fileDownload');
       const pdfContent = generatePDFContent(selectedOrder, settings);
-      const blob = new Blob([pdfContent], { type: 'text/plain' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `struk-${selectedOrder.id}.pdf`;
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-      URL.revokeObjectURL(url);
+      const filename = `struk-${selectedOrder.id}.pdf`;
+      
+      const result = await downloadText(pdfContent, filename);
+      const message = getDownloadMessage(result, filename);
+      
+      notify({
+        type: message.type,
+        title: message.title,
+        message: message.message,
+      });
     }
   };
   
   // Helper function untuk handle save PDF
-  const handleSavePDFOrder = () => {
+  const handleSavePDFOrder = async () => {
     if (!selectedOrder) return;
-    const pdfContent = generatePDFContent(selectedOrder, settings);
-    const blob = new Blob([pdfContent], { type: 'text/plain' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `struk-${selectedOrder.id}.pdf`;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    URL.revokeObjectURL(url);
-    setShowShareModal(false);
+    
+    try {
+      const { downloadText, getDownloadMessage } = await import('@/lib/fileDownload');
+      const pdfContent = generatePDFContent(selectedOrder, settings);
+      const filename = `struk-${selectedOrder.id}.pdf`;
+      
+      const result = await downloadText(pdfContent, filename);
+      const message = getDownloadMessage(result, filename);
+      
+      notify({
+        type: message.type,
+        title: message.title,
+        message: message.message,
+      });
+      
+      setShowShareModal(false);
+    } catch (error) {
+      console.error('Save PDF error:', error);
+      notify({
+        type: 'error',
+        title: 'Gagal Menyimpan',
+        message: 'Gagal menyimpan file',
+      });
+    }
   };
   const [selectedOrder, setSelectedOrder] = useState<Order | null>(null);
   const [showShareModal, setShowShareModal] = useState(false);
+  const [refundReason, setRefundReason] = useState('');
+  const [showRefundModal, setShowRefundModal] = useState(false);
 
   useEffect(() => {
     loadOrders();
-  }, [loadOrders]);
+
+    // Subscribe to order changes from other devices
+    const unsubscribe = subscribeToDelta('order', () => {
+      console.log('[Orders] Sync event received - reloading orders');
+      loadOrders();
+    });
+
+    return unsubscribe;
+  }, [loadOrders, subscribeToDelta]);
 
   const filteredOrders = orders.filter((order) => {
     const matchesSearch =
@@ -471,19 +580,47 @@ export default function Orders() {
                 </div>
               </div>
 
-              <div style={{ display: 'flex', gap: '12px', marginTop: '24px', borderTop: '1px solid var(--border-color)', paddingTop: '20px' }}>
-                <button
-                  className="btn btn-secondary"
-                  onClick={handlePrintOrder}
-                  onTouchEnd={(e) => {
-                    e.preventDefault();
-                    handlePrintOrder();
-                  }}
-                  style={{ flex: 1 }}
-                >
-                  <Printer size={18} />
-                  Print
-                </button>
+              <div style={{ display: 'flex', gap: '12px', marginTop: '24px', borderTop: '1px solid var(--border-color)', paddingTop: '20px', flexWrap: 'wrap' }}>
+                {isThermalPrinterSupported() && (
+                  <button
+                    className="btn btn-primary"
+                    onClick={async () => {
+                      try {
+                        await printToBluetoothPrinter(selectedOrder, settings, notify);
+                      } catch (error) {
+                        console.error('Bluetooth print error:', error);
+                      }
+                    }}
+                    onTouchEnd={(e) => {
+                      e.preventDefault();
+                      (async () => {
+                        try {
+                          await printToBluetoothPrinter(selectedOrder, settings, notify);
+                        } catch (error) {
+                          console.error('Bluetooth print error:', error);
+                        }
+                      })();
+                    }}
+                    style={{ flex: 1, minWidth: '140px' }}
+                  >
+                    <Printer size={18} />
+                    Print Bluetooth
+                  </button>
+                )}
+                {isPrintAvailable() && (
+                  <button
+                    className="btn btn-secondary"
+                    onClick={handlePrintOrder}
+                    onTouchEnd={(e) => {
+                      e.preventDefault();
+                      handlePrintOrder();
+                    }}
+                    style={{ flex: 1, minWidth: '100px' }}
+                  >
+                    <Printer size={18} />
+                    Print
+                  </button>
+                )}
                 <button
                   className="btn btn-secondary"
                   onClick={() => {
@@ -498,11 +635,21 @@ export default function Orders() {
                     document.body.removeChild(a);
                     URL.revokeObjectURL(url);
                   }}
-                  style={{ flex: 1 }}
+                  style={{ flex: 1, minWidth: '100px' }}
                 >
                   <Download size={18} />
                   Simpan
                 </button>
+                {selectedOrder.status === 'completed' && (
+                  <button
+                    className="btn btn-danger"
+                    onClick={() => setShowRefundModal(true)}
+                    style={{ flex: 1, minWidth: '100px' }}
+                  >
+                    <RotateCcw size={18} />
+                    Refund
+                  </button>
+                )}
               </div>
             </motion.div>
           </motion.div>
@@ -710,6 +857,90 @@ export default function Orders() {
                   Simpan sebagai PDF (Text Format)
                 </button>
                 </div>
+              </div>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* Refund Modal */}
+      <AnimatePresence>
+        {showRefundModal && selectedOrder && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            style={{
+              position: 'fixed',
+              top: 0,
+              left: 0,
+              right: 0,
+              bottom: 0,
+              background: 'rgba(0, 0, 0, 0.8)',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              zIndex: 1002,
+              padding: '20px',
+            }}
+            onClick={() => {
+              setShowRefundModal(false);
+              setRefundReason('');
+            }}
+          >
+            <motion.div
+              initial={{ scale: 0.9, opacity: 0 }}
+              animate={{ scale: 1, opacity: 1 }}
+              exit={{ scale: 0.9, opacity: 0 }}
+              className="card"
+              style={{ maxWidth: '400px', width: '100%' }}
+              onClick={(e) => e.stopPropagation()}
+            >
+              <h2 style={{ fontSize: '24px', fontWeight: 700, marginBottom: '24px', color: '#ff6b6b' }}>
+                Konfirmasi Refund
+              </h2>
+              
+              <div style={{ marginBottom: '24px', padding: '16px', background: 'rgba(255, 107, 107, 0.1)', borderRadius: '8px', border: '1px solid rgba(255, 107, 107, 0.3)' }}>
+                <p style={{ color: '#a0a0b0', fontSize: '13px', marginBottom: '8px' }}>Order ID</p>
+                <p style={{ color: '#fff', fontSize: '14px', fontWeight: 600, marginBottom: '12px' }}>{selectedOrder.id}</p>
+                
+                <p style={{ color: '#a0a0b0', fontSize: '13px', marginBottom: '8px' }}>Jumlah Refund</p>
+                <p style={{ color: '#00ff88', fontSize: '20px', fontWeight: 800 }}>Rp {selectedOrder.total.toLocaleString('id-ID')}</p>
+              </div>
+
+              <div style={{ marginBottom: '24px' }}>
+                <label style={{ display: 'block', marginBottom: '8px', fontSize: '14px', fontWeight: 500 }}>
+                  Alasan Refund *
+                </label>
+                <textarea
+                  className="input"
+                  placeholder="Cth: Customer request, barang tidak sesuai, dll..."
+                  value={refundReason}
+                  onChange={(e) => setRefundReason(e.target.value)}
+                  style={{ width: '100%', minHeight: '80px', resize: 'vertical' }}
+                />
+              </div>
+
+              <div style={{ display: 'flex', gap: '12px' }}>
+                <button
+                  className="btn btn-secondary"
+                  onClick={() => {
+                    setShowRefundModal(false);
+                    setRefundReason('');
+                  }}
+                  style={{ flex: 1 }}
+                >
+                  Batal
+                </button>
+                <button
+                  className="btn btn-danger"
+                  onClick={handleRefund}
+                  disabled={!refundReason.trim()}
+                  style={{ flex: 1 }}
+                >
+                  <RotateCcw size={18} />
+                  Proses Refund
+                </button>
               </div>
             </motion.div>
           </motion.div>

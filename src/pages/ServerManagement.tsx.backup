@@ -1,0 +1,1332 @@
+/**
+ * Server Management Page
+ * 
+ * Sections:
+ * 1. Redis Configuration - Setup & test connection
+ * 2. Branch Management - CRUD operations for branches
+ * 3. Device Integration - QR code & setup codes
+ */
+
+import React, { useState, useEffect } from 'react';
+import { useStore } from '@/store/useStore';
+import type { Branch } from '@/types';
+import { generateBranchSetupQR, formatSetupCode } from '@/lib/qrCodeGenerator';
+import { getSetupCodeValidity } from '@/lib/qrCodeGenerator';
+
+interface RedisConfig {
+  url: string;
+  token: string;
+  isConnected: boolean;
+  lastChecked?: Date;
+  error?: string;
+}
+
+interface GeneratedQRCode {
+  setupCode: string;
+  branchId: string;
+  dataUrl: string;
+  expiresAt: number;
+  createdAt: number;
+}
+
+interface BranchFormProps {
+  initialData?: Branch;
+  onSave: (data: Omit<Branch, 'id' | 'createdAt'>) => Promise<void>;
+  onCancel: () => void;
+}
+
+const ServerManagement: React.FC = () => {
+  const store = useStore();
+  const [activeTab, setActiveTab] = useState<'redis' | 'branches' | 'devices'>('redis');
+  
+  // Helper to extract URL from env var format if needed
+  const extractRedisUrl = (value: string | null): string => {
+    if (!value) return '';
+    console.log('[extractRedisUrl] Input:', value);
+    
+    // If it's in format: UPSTASH_REDIS_REST_URL="https://..."
+    const match = value.match(/UPSTASH_REDIS_REST_URL="([^"]+)"/);
+    if (match) {
+      console.log('[extractRedisUrl] Matched format 1:', match[1]);
+      return match[1];
+    }
+    
+    // If it's in format: UPSTASH_REDIS_REST_URL=https://... (without quotes)
+    const match2 = value.match(/UPSTASH_REDIS_REST_URL=([^\s]+)/);
+    if (match2) {
+      console.log('[extractRedisUrl] Matched format 2:', match2[1]);
+      return match2[1];
+    }
+    
+    // If it contains https:// anywhere, extract just the URL
+    const match3 = value.match(/(https?:\/\/[^\s"]+)/);
+    if (match3) {
+      console.log('[extractRedisUrl] Matched format 3:', match3[1]);
+      return match3[1];
+    }
+    
+    console.log('[extractRedisUrl] No match, returning as-is:', value);
+    return value;
+  };
+
+  // Helper to extract token from env var format if needed
+  const extractRedisToken = (value: string | null): string => {
+    if (!value) return '';
+    console.log('[extractRedisToken] Input:', value);
+    
+    // If it's in format: UPSTASH_REDIS_REST_TOKEN="..."
+    const match = value.match(/UPSTASH_REDIS_REST_TOKEN="([^"]+)"/);
+    if (match) {
+      console.log('[extractRedisToken] Matched format 1:', match[1]);
+      return match[1];
+    }
+    
+    // If it's in format: UPSTASH_REDIS_REST_TOKEN=... (without quotes)
+    const match2 = value.match(/UPSTASH_REDIS_REST_TOKEN=([^\s]+)/);
+    if (match2) {
+      console.log('[extractRedisToken] Matched format 2:', match2[1]);
+      return match2[1];
+    }
+    
+    console.log('[extractRedisToken] No match, returning as-is:', value);
+    return value;
+  };
+  
+  const [redisConfig, setRedisConfig] = useState<RedisConfig>({
+    url: extractRedisUrl(localStorage.getItem('redis:url')),
+    token: localStorage.getItem('redis:token') || '',
+    isConnected: false,
+  });
+
+  const [branches, setBranches] = useState<Branch[]>([]);
+  const [showBranchForm, setShowBranchForm] = useState(false);
+  const [editingBranch, setEditingBranch] = useState<Branch | null>(null);
+  const [generatedQRCodes, setGeneratedQRCodes] = useState<GeneratedQRCode[]>([]);
+  const [selectedQRCodeBranch, setSelectedQRCodeBranch] = useState<string>('');
+  const [isGeneratingQR, setIsGeneratingQR] = useState(false);
+  const [qrError, setQrError] = useState<string>('');
+
+  // Load branches on mount
+  useEffect(() => {
+    loadBranches();
+  }, []);
+
+  // ============ REDIS CONFIGURATION ============
+
+  const testRedisConnection = async () => {
+    try {
+      // Clean URL before using
+      const cleanUrl = redisConfig.url.includes('UPSTASH_REDIS_REST_URL=') 
+        ? redisConfig.url.match(/https?:\/\/[^\s"]+/)?.[0] || redisConfig.url
+        : redisConfig.url;
+
+      // Simple connection test
+      const response = await fetch(`${cleanUrl}/ping`, {
+        headers: {
+          Authorization: `Bearer ${redisConfig.token}`,
+        },
+      });
+
+      if (response.ok) {
+        setRedisConfig((prev) => ({
+          ...prev,
+          isConnected: true,
+          lastChecked: new Date(),
+          error: undefined,
+        }));
+        alert('✅ Redis connection successful!');
+      } else {
+        throw new Error('Invalid credentials or server error');
+      }
+    } catch (error) {
+      const errorMsg = error instanceof Error ? error.message : 'Connection failed';
+      setRedisConfig((prev) => ({
+        ...prev,
+        isConnected: false,
+        error: errorMsg,
+        lastChecked: new Date(),
+      }));
+      alert(`❌ Connection test failed: ${errorMsg}`);
+    }
+  };
+
+  const saveRedisConfig = async () => {
+    try {
+      // VALIDATION: URL dan token wajib ada
+      if (!redisConfig.url || !redisConfig.token) {
+        throw new Error('Redis URL dan token wajib diisi');
+      }
+
+      // VALIDATION: URL format
+      const urlTrimmed = redisConfig.url.trim();
+      if (!urlTrimmed.startsWith('https://') && !urlTrimmed.startsWith('http://')) {
+        throw new Error('Redis URL harus dimulai dengan https:// atau http://');
+      }
+
+      // VALIDATION: Token format (basic check)
+      const tokenTrimmed = redisConfig.token.trim();
+      if (tokenTrimmed.length < 10) {
+        throw new Error('Redis token terlalu pendek. Pastikan token sudah benar.');
+      }
+
+      // Clean URL before using
+      const cleanUrl = redisConfig.url.includes('UPSTASH_REDIS_REST_URL=') 
+        ? redisConfig.url.match(/https?:\/\/[^\s"]+/)?.[0] || redisConfig.url
+        : redisConfig.url;
+
+      console.log('[REDIS] Original URL:', redisConfig.url);
+      console.log('[REDIS] Clean URL:', cleanUrl);
+
+      // TEST CONNECTION: Pastikan Redis accessible sebelum switch
+      console.log('[REDIS] Testing connection...');
+      const response = await fetch(`${cleanUrl}/ping`, {
+        headers: {
+          Authorization: `Bearer ${redisConfig.token}`,
+        },
+      });
+
+      if (!response.ok) {
+        if (response.status === 401) {
+          throw new Error('Token tidak valid. Silakan periksa kembali Redis token Anda.');
+        } else if (response.status === 404) {
+          throw new Error('URL Redis tidak valid. Silakan periksa kembali URL Anda.');
+        } else {
+          throw new Error(`Server Redis error: ${response.status} ${response.statusText}`);
+        }
+      }
+
+      console.log('[REDIS] ✅ Connection test passed, switching storage...');
+
+      // SWITCH STORAGE: Ini akan migrate data dari local ke Redis
+      await store.switchStorage('redis', cleanUrl, redisConfig.token);
+
+      // SAVE TO LOCALSTORAGE: Backup configuration (clean URL only)
+      localStorage.setItem('redis:url', cleanUrl);
+      localStorage.setItem('redis:token', redisConfig.token);
+
+      setRedisConfig((prev) => ({
+        ...prev,
+        url: cleanUrl,
+        isConnected: true,
+        lastChecked: new Date(),
+        error: undefined,
+      }));
+
+      alert('✅ Konfigurasi Redis berhasil disimpan!\n\nAplikasi sekarang menggunakan Redis storage. Semua data akan tersinkronisasi di semua perangkat.');
+    } catch (error) {
+      const errorMsg = error instanceof Error ? error.message : 'Unknown error';
+      console.error('[REDIS] ❌ Save config error:', errorMsg);
+      setRedisConfig((prev) => ({
+        ...prev,
+        isConnected: false,
+        error: errorMsg,
+        lastChecked: new Date(),
+      }));
+      alert(`❌ Gagal menyimpan konfigurasi Redis:\n\n${errorMsg}`);
+    }
+        isConnected: false,
+        error: errorMsg,
+        lastChecked: new Date(),
+      }));
+      alert(`❌ Failed to save Redis config:\n${errorMsg}`);
+      console.error('Redis config error:', error);
+    }
+  };
+
+  // ============ BRANCH MANAGEMENT ============
+
+  const loadBranches = async () => {
+    try {
+      // TODO: Load from Redis when integrated
+      setBranches(store.branches || []);
+    } catch (error) {
+      console.error('Failed to load branches:', error);
+    }
+  };
+
+  const createBranch = async (branchData: Omit<Branch, 'id' | 'createdAt'>) => {
+    try {
+      const newBranch: Branch = {
+        ...branchData,
+        id: `branch-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`,
+        createdAt: new Date().toISOString(),
+      };
+
+      setBranches((prev) => [...prev, newBranch]);
+      setShowBranchForm(false);
+
+      // TODO: Save to Redis and emit sync event
+      return newBranch;
+    } catch (error) {
+      console.error('Failed to create branch:', error);
+      throw error;
+    }
+  };
+
+  const updateBranch = async (branchId: string, updates: Partial<Branch>) => {
+    try {
+      setBranches((prev) =>
+        prev.map((branch) =>
+          branch.id === branchId ? { ...branch, ...updates } : branch
+        )
+      );
+      setEditingBranch(null);
+
+      // TODO: Update in Redis and emit sync event
+    } catch (error) {
+      console.error('Failed to update branch:', error);
+      throw error;
+    }
+  };
+
+  const deleteBranch = async (branchId: string) => {
+    if (!confirm('Delete this branch? This action cannot be undone.')) {
+      return;
+    }
+
+    try {
+      setBranches((prev) => prev.filter((branch) => branch.id !== branchId));
+
+      // TODO: Delete from Redis and emit sync event
+    } catch (error) {
+      console.error('Failed to delete branch:', error);
+      throw error;
+    }
+  };
+
+  // ============ DEVICE INTEGRATION ============
+
+  const handleGenerateQRCode = async () => {
+    if (!selectedQRCodeBranch) {
+      setQrError('Please select a branch');
+      return;
+    }
+
+    if (!redisConfig.url || !redisConfig.token) {
+      setQrError('Redis URL and token are required');
+      return;
+    }
+
+    setIsGeneratingQR(true);
+    setQrError('');
+
+    try {
+      // Clean URL before using
+      const cleanUrl = redisConfig.url.includes('UPSTASH_REDIS_REST_URL=') 
+        ? redisConfig.url.match(/https?:\/\/[^\s"]+/)?.[0] || redisConfig.url
+        : redisConfig.url;
+
+      // Generate QR code with current Redis config
+      const qrCode = await generateBranchSetupQR(
+        selectedQRCodeBranch,
+        cleanUrl,
+        redisConfig.token,
+        24 // 24 hours expiration
+      );
+
+      setGeneratedQRCodes((prev) => [
+        ...prev,
+        {
+          ...qrCode,
+          branchId: selectedQRCodeBranch,
+        },
+      ]);
+    } catch (error) {
+      setQrError(`Failed to generate QR code: ${error instanceof Error ? error.message : 'Unknown error'}`);
+      console.error('QR generation error:', error);
+    } finally {
+      setIsGeneratingQR(false);
+    }
+  };
+
+  const handleCopySetupCode = (code: string) => {
+    navigator.clipboard.writeText(code);
+    alert('Setup code copied to clipboard');
+  };
+
+  const handleDownloadQRCode = async (qrCode: GeneratedQRCode) => {
+    try {
+      const { downloadImage, getDownloadMessage } = await import('@/lib/fileDownload');
+      
+      // Convert data URL to blob
+      const response = await fetch(qrCode.dataUrl);
+      const blob = await response.blob();
+      
+      const filename = `qr-code-${qrCode.branchId}-${qrCode.setupCode}.png`;
+      const result = await downloadImage(blob, filename, 'png');
+      const message = getDownloadMessage(result, filename);
+      
+      alert(message.message);
+    } catch (error) {
+      console.error('QR download error:', error);
+      alert('Gagal mengunduh QR code');
+    }
+  };
+
+  // ============ RENDER SECTIONS ============
+
+  const renderRedisSection = () => (
+    <div className="redis-section">
+      <h2>Redis Configuration</h2>
+      
+      {/* Current Storage Status */}
+      <div style={{
+        padding: '12px 16px',
+        background: store.settings.storageType === 'redis' ? 'rgba(40, 167, 69, 0.1)' : 'rgba(220, 53, 69, 0.1)',
+        border: `1px solid ${store.settings.storageType === 'redis' ? '#28a745' : '#dc3545'}`,
+        borderRadius: '6px',
+        marginBottom: '20px',
+        color: store.settings.storageType === 'redis' ? '#28a745' : '#dc3545',
+        fontSize: '13px',
+        fontWeight: 600,
+      }}>
+        {store.settings.storageType === 'redis' 
+          ? '✅ Currently using Redis storage - All data syncs across devices'
+          : '⚠️ Currently using local storage - Configure Redis to enable multi-device sync'}
+      </div>
+
+      <div className="form-group">
+        <label>Redis URL</label>
+        <input
+          type="text"
+          placeholder="https://api-us-east-1.upstash.io"
+          value={redisConfig.url}
+          onChange={(e) =>
+            setRedisConfig((prev) => ({ ...prev, url: e.target.value }))
+          }
+        />
+      </div>
+
+      <div className="form-group">
+        <label>Redis Token (Masked)</label>
+        <input
+          type="password"
+          placeholder="Enter your Upstash Redis token"
+          value={redisConfig.token}
+          onChange={(e) =>
+            setRedisConfig((prev) => ({ ...prev, token: e.target.value }))
+          }
+        />
+      </div>
+
+      <div className="button-group">
+        <button onClick={testRedisConnection} className="btn btn-primary">
+          Test Connection
+        </button>
+        <button onClick={saveRedisConfig} className="btn btn-secondary">
+          Save Configuration
+        </button>
+      </div>
+
+      {/* Status Indicator */}
+      <div className={`status-indicator ${redisConfig.isConnected ? 'connected' : 'disconnected'}`}>
+        <span className="status-dot"></span>
+        <span className="status-text">
+          {redisConfig.isConnected ? 'Connected ✓' : 'Disconnected ✗'}
+        </span>
+        {redisConfig.lastChecked && (
+          <span className="status-time">
+            Last checked: {new Date(redisConfig.lastChecked).toLocaleTimeString()}
+          </span>
+        )}
+        {redisConfig.error && (
+          <span className="status-error">Error: {redisConfig.error}</span>
+        )}
+      </div>
+    </div>
+  );
+
+  const renderBranchesSection = () => (
+    <div className="branches-section">
+      <div className="section-header">
+        <h2>Branch Management</h2>
+        <button
+          onClick={() => setShowBranchForm(true)}
+          className="btn btn-primary"
+        >
+          + Add New Branch
+        </button>
+      </div>
+
+      {/* Branch List */}
+      <div className="branches-list">
+        {branches.length === 0 ? (
+          <p className="empty-state">No branches created yet</p>
+        ) : (
+          branches.map((branch) => (
+            <div key={branch.id} className="branch-card">
+              <div className="branch-info">
+                <h3>{branch.name}</h3>
+                <p className="branch-location">{branch.location}</p>
+                <p className="branch-code">Code: {branch.code}</p>
+              </div>
+
+              <div className="branch-actions">
+                <button
+                  onClick={() => setEditingBranch(branch)}
+                  className="btn btn-sm btn-secondary"
+                >
+                  Edit
+                </button>
+                <button
+                  onClick={() => deleteBranch(branch.id)}
+                  className="btn btn-sm btn-danger"
+                >
+                  Delete
+                </button>
+              </div>
+            </div>
+          ))
+        )}
+      </div>
+
+      {/* Branch Form Modal */}
+      {(showBranchForm || editingBranch) && (
+        <BranchForm
+          initialData={editingBranch || undefined}
+          onSave={async (data) => {
+            if (editingBranch) {
+              await updateBranch(editingBranch.id, data);
+            } else {
+              await createBranch(data as Omit<Branch, 'id' | 'createdAt'>);
+            }
+          }}
+          onCancel={() => {
+            setShowBranchForm(false);
+            setEditingBranch(null);
+          }}
+        />
+      )}
+    </div>
+  );
+
+  const renderDevicesSection = () => (
+    <div className="devices-section">
+      <h2>Device Integration</h2>
+
+      <div className="device-setup-grid">
+        {/* Generate Setup Code */}
+        <div className="setup-card">
+          <h3>Setup Code</h3>
+          <p>Generate an alphanumeric setup code for manual device entry</p>
+          <select className="branch-selector">
+            <option value="">Select a branch...</option>
+            {branches.map((branch) => (
+              <option key={branch.id} value={branch.id}>
+                {branch.name}
+              </option>
+            ))}
+          </select>
+          <button className="btn btn-primary">Generate Code</button>
+        </div>
+
+        {/* Generate QR Code */}
+        <div className="setup-card">
+          <h3>QR Code Generation</h3>
+          <p>Generate a QR code for quick device setup</p>
+
+          {qrError && <div className="error-message">{qrError}</div>}
+
+          <select
+            className="branch-selector"
+            value={selectedQRCodeBranch}
+            onChange={(e) => setSelectedQRCodeBranch(e.target.value)}
+          >
+            <option value="">Select a branch...</option>
+            {branches.map((branch) => (
+              <option key={branch.id} value={branch.id}>
+                {branch.name}
+              </option>
+            ))}
+          </select>
+
+          <button
+            className="btn btn-primary"
+            onClick={handleGenerateQRCode}
+            disabled={isGeneratingQR}
+          >
+            {isGeneratingQR ? 'Generating...' : 'Generate QR Code'}
+          </button>
+        </div>
+
+        {/* Display Generated QR Codes */}
+        {generatedQRCodes.length > 0 && (
+          <div className="generated-qrcodes-section">
+            <h3>Generated QR Codes</h3>
+            <div className="qrcode-list">
+              {generatedQRCodes.map((qr, index) => {
+                const validity = getSetupCodeValidity(qr.expiresAt);
+                const branch = branches.find((b) => b.id === qr.branchId);
+
+                return (
+                  <div key={index} className="qrcode-card">
+                    <div className="qrcode-header">
+                      <h4>{branch?.name || qr.branchId}</h4>
+                      <span
+                        className={`validity-badge ${validity.isExpired ? 'expired' : 'valid'}`}
+                      >
+                        {validity.isExpired
+                          ? 'Expired'
+                          : `Expires in ${validity.formattedTime}`}
+                      </span>
+                    </div>
+
+                    <div className="qrcode-image">
+                      <img src={qr.dataUrl} alt={`QR Code for ${qr.branchId}`} />
+                    </div>
+
+                    <div className="setup-code-display">
+                      <label>Setup Code:</label>
+                      <div className="code-with-copy">
+                        <code>{formatSetupCode(qr.setupCode)}</code>
+                        <button
+                          className="btn-copy"
+                          onClick={() => handleCopySetupCode(qr.setupCode)}
+                          title="Copy setup code"
+                        >
+                          📋 Copy
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="qrcode-actions">
+                      <button
+                        className="btn btn-secondary"
+                        onClick={() => handleDownloadQRCode(qr)}
+                      >
+                        Download QR Code
+                      </button>
+                    </div>
+
+                    <div className="qrcode-info">
+                      <p>
+                        <strong>Created:</strong>{' '}
+                        {new Date(qr.createdAt).toLocaleString()}
+                      </p>
+                      <p>
+                        <strong>Expires:</strong>{' '}
+                        {new Date(qr.expiresAt).toLocaleString()}
+                      </p>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* Connected Devices */}
+      <div className="connected-devices">
+        <h3>Connected Devices</h3>
+        <p className="empty-state">No devices connected yet</p>
+      </div>
+
+      {/* Sync Status */}
+      <div className="sync-status-section">
+        <h3>Sync Status</h3>
+        <div className="sync-info">
+          <p>Total devices syncing: 0</p>
+          <p>Last sync: {new Date().toLocaleTimeString()}</p>
+          <p className="sync-method">Method: WebSocket + Polling</p>
+        </div>
+      </div>
+    </div>
+  );
+
+  return (
+    <div className="server-management-page">
+      <header className="page-header">
+        <h1>Server Management</h1>
+        <p>Manage Redis configuration, branches, and device integration</p>
+      </header>
+
+      {/* Tab Navigation */}
+      <div className="tab-navigation">
+        <button
+          className={`tab-btn ${activeTab === 'redis' ? 'active' : ''}`}
+          onClick={() => setActiveTab('redis')}
+        >
+          Redis Config
+        </button>
+        <button
+          className={`tab-btn ${activeTab === 'branches' ? 'active' : ''}`}
+          onClick={() => setActiveTab('branches')}
+        >
+          Branches
+        </button>
+        <button
+          className={`tab-btn ${activeTab === 'devices' ? 'active' : ''}`}
+          onClick={() => setActiveTab('devices')}
+        >
+          Device Setup
+        </button>
+      </div>
+
+      {/* Tab Content */}
+      <div className="tab-content">
+        {activeTab === 'redis' && renderRedisSection()}
+        {activeTab === 'branches' && renderBranchesSection()}
+        {activeTab === 'devices' && renderDevicesSection()}
+      </div>
+
+      <style>{`
+        .server-management-page {
+          padding: 2rem;
+          max-width: 1200px;
+          margin: 0 auto;
+        }
+
+        .page-header {
+          margin-bottom: 2rem;
+        }
+
+        .page-header h1 {
+          font-size: 2rem;
+          margin-bottom: 0.5rem;
+        }
+
+        .page-header p {
+          color: #ffffff;
+        }
+
+        .tab-navigation {
+          display: flex;
+          gap: 1rem;
+          border-bottom: 2px solid #eee;
+          margin-bottom: 2rem;
+        }
+
+        .tab-btn {
+          padding: 1rem 1.5rem;
+          color: #ffff;
+          background: none;
+          border: none;
+          border-bottom: 3px solid transparent; 
+          cursor: pointer;
+          font-size: 1rem;
+          transition: all 0.3s;
+        }
+
+        .tab-btn:hover {
+          color: #007bff;
+        }
+
+        .tab-btn.active {
+          color: #007bff;
+          border-bottom-color: #007bff;
+        }
+
+        .tab-content {
+          animation: fadeIn 0.3s;
+        }
+
+        @keyframes fadeIn {
+          from { opacity: 0; }
+          to { opacity: 1; }
+        }
+
+        /* Redis Section */
+        .redis-section {
+          background: #525252;
+          padding: 2rem;
+          border-radius: 8px;
+        }
+
+        .redis-section h2 {
+          margin-bottom: 1.5rem;
+        }
+
+        .form-group {
+          margin-bottom: 1.5rem;
+        }
+
+        .form-group label {
+          display: block;
+          margin-bottom: 0.5rem;
+          font-weight: 500;
+        }
+
+        .form-group input {
+          width: 100%;
+          padding: 0.75rem;
+          border: 1px solid #4a4949;
+          border-radius: 4px;
+          font-size: 1rem;
+        }
+
+        .button-group {
+          display: flex;
+          gap: 1rem;
+          margin-bottom: 2rem;
+        }
+
+        .btn {
+          padding: 0.75rem 1.5rem;
+          border: none;
+          border-radius: 4px;
+          cursor: pointer;
+          font-size: 1rem;
+          transition: all 0.3s;
+        }
+
+        .btn-primary {
+          background: #007bff;
+          color: #fff;
+        }
+
+        .btn-primary:hover {
+          background: #0056b3;
+        }
+
+        .btn-secondary {
+          background: #6c757d;
+          color: white;
+        }
+
+        .btn-secondary:hover {
+          background: #545b62;
+        }
+
+        .btn-danger {
+          background: #dc3545;
+          color: white;
+        }
+
+        .btn-danger:hover {
+          background: #c82333;
+        }
+
+        .btn-sm {
+          padding: 0.5rem 1rem;
+          font-size: 0.9rem;
+        }
+
+        .status-indicator {
+          padding: 1.5rem;
+          border-radius: 4px;
+          display: flex;
+          align-items: center;
+          gap: 1rem;
+        }
+
+        .status-indicator.connected {
+          background: #131513;
+          border: 1px solid #c3e6cb;
+        }
+
+        .status-indicator.disconnected {
+          background: #171414;
+          border: 1px solid #f5c6cb;
+        }
+
+        .status-dot {
+          width: 12px;
+          height: 12px;
+          border-radius: 50%;
+          background: currentColor;
+        }
+
+        .status-indicator.connected .status-dot {
+          background: #28a745;
+        }
+
+        .status-indicator.disconnected .status-dot {
+          background: #dc3545;
+        }
+
+        .status-text {
+          font-weight: 500;
+        }
+
+        .status-time {
+          font-size: 0.9rem;
+          color: #666;
+          margin-left: auto;
+        }
+
+        .status-error {
+          color: #dc3545;
+          font-size: 0.9rem;
+          margin-left: auto;
+        }
+
+        /* Branches Section */
+        .branches-section h2 {
+          margin-bottom: 1.5rem;
+        }
+
+        .section-header {
+          display: flex;
+          justify-content: space-between;
+          align-items: center;
+          margin-bottom: 2rem;
+        }
+
+        .branches-list {
+          display: grid;
+          grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+          gap: 1.5rem;
+        }
+
+        .branch-card {
+          background: #000;
+          border: 1px solid #ddd;
+          border-radius: 8px;
+          padding: 1.5rem;
+          display: flex;
+          flex-direction: column;
+          gap: 1rem;
+        }
+
+        .branch-info h3 {
+          margin: 0;
+          font-size: 1.2rem;
+        }
+
+        .branch-location {
+          color: #666;
+          margin: 0.5rem 0;
+        }
+
+        .branch-code {
+          font-size: 0.9rem;
+          color: #999;
+          margin: 0.5rem 0;
+        }
+
+        .device-count {
+          font-weight: 500;
+          color: #007bff;
+          margin: 0;
+        }
+
+        .branch-actions {
+          display: flex;
+          gap: 0.5rem;
+          margin-top: auto;
+        }
+
+        .branch-actions .btn {
+          flex: 1;
+          text-align: center;
+        }
+
+        .empty-state {
+          text-align: center;
+          color: #bdb8b8;
+          padding: 2rem;
+        }
+
+        /* Devices Section */
+        .devices-section h2 {
+          margin-bottom: 1.5rem;
+        }
+
+        .device-setup-grid {
+          display: grid;
+          grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+          gap: 1.5rem;
+          margin-bottom: 2rem;
+        }
+
+        .setup-card {
+          background: #666;
+          border: 1px solid #ddd;
+          border-radius: 8px;
+          padding: 1.5rem;
+        }
+
+        .setup-card h3 {
+          margin-top: 0;
+        }
+
+        .setup-card p {
+          color: #ffffff;
+          margin: 0.5rem 0;
+        }
+
+        .branch-selector {
+          width: 100%;
+          padding: 0.75rem;
+          border: 1px solid #ddd;
+          border-radius: 4px;
+          margin: 1rem 0;
+        }
+
+        .connected-devices {
+          background: #666;
+          padding: 1.5rem;
+          border-radius: 8px;
+          margin-bottom: 2rem;
+        }
+
+        .device-list {
+          display: grid;
+          gap: 1rem;
+          margin-top: 1rem;
+        }
+
+        .device-item {
+          background: white;
+          padding: 1rem;
+          border-radius: 4px;
+          border-left: 4px solid #007bff;
+        }
+
+        .device-info {
+          margin-bottom: 0.5rem;
+        }
+
+        .device-name {
+          font-weight: 500;
+          margin: 0;
+        }
+
+        .device-branch {
+          color: #666;
+          margin: 0.25rem 0;
+          font-size: 0.9rem;
+        }
+
+        .device-status {
+          margin: 0.25rem 0;
+          font-size: 0.9rem;
+        }
+
+        .status-badge {
+          padding: 0.25rem 0.75rem;
+          border-radius: 12px;
+          background: #666;
+          color: #007bff;
+          font-weight: 500;
+        }
+
+        .device-lastSeen {
+          color: #999;
+          font-size: 0.85rem;
+          margin: 0;
+        }
+
+        .sync-status-section {
+          background: #666;
+          padding: 1.5rem;
+          border-radius: 8px;
+        }
+
+        .sync-info p {
+          margin: 0.5rem 0;
+        }
+
+        .sync-method {
+          color: #666;
+          font-style: italic;
+        }
+      `}</style>
+    </div>
+  );
+};
+
+// ============ BRANCH FORM COMPONENT ============
+
+const BranchForm: React.FC<BranchFormProps> = ({ initialData, onSave, onCancel }) => {
+  const [formData, setFormData] = useState({
+    name: initialData?.name || '',
+    location: initialData?.location || '',
+    code: initialData?.code || `BRANCH-${Math.random().toString(36).substr(2, 6).toUpperCase()}`,
+    ownerId: initialData?.ownerId || '',
+    managers: initialData?.managers || [],
+  });
+
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+
+    if (!formData.name || !formData.location) {
+      setError('Please fill in all fields');
+      return;
+    }
+
+    if (!formData.ownerId) {
+      setError('Please select an owner');
+      return;
+    }
+
+    try {
+      setLoading(true);
+      setError(null);
+      await onSave(formData as Omit<Branch, 'id' | 'createdAt'>);
+      setError(null);
+    } catch (err) {
+      const errorMessage = err instanceof Error ? err.message : 'Failed to save branch';
+      setError(errorMessage);
+      console.error('Branch save error:', err);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  return (
+    <div className="branch-form-overlay">
+      <div className="branch-form-modal">
+        <h2>{initialData ? 'Edit Branch' : 'Add New Branch'}</h2>
+
+        <form onSubmit={handleSubmit}>
+          <div className="form-group">
+            <label>Branch Name</label>
+            <input
+              type="text"
+              value={formData.name}
+              onChange={(e) => setFormData({ ...formData, name: e.target.value })}
+              placeholder="e.g., HQ Jakarta"
+              required
+            />
+          </div>
+
+          <div className="form-group">
+            <label>Location</label>
+            <input
+              type="text"
+              value={formData.location}
+              onChange={(e) => setFormData({ ...formData, location: e.target.value })}
+              placeholder="e.g., Jl. Sudirman No. 123"
+              required
+            />
+          </div>
+
+          <div className="form-group">
+            <label>Branch Code (QR Identifier)</label>
+            <input
+              type="text"
+              value={formData.code}
+              onChange={(e) => setFormData({ ...formData, code: e.target.value })}
+              placeholder="Auto-generated"
+              readOnly
+            />
+          </div>
+
+          <div className="form-group">
+            <label>Owner ID</label>
+            <input
+              type="text"
+              value={formData.ownerId}
+              onChange={(e) => setFormData({ ...formData, ownerId: e.target.value })}
+              placeholder="e.g., user-123"
+              required
+            />
+          </div>
+
+          {error && <p className="error-message">{error}</p>}
+
+          <div className="form-actions">
+            <button type="button" onClick={onCancel} className="btn btn-secondary" disabled={loading}>
+              Cancel
+            </button>
+            <button type="submit" className="btn btn-primary" disabled={loading}>
+              {loading ? 'Saving...' : 'Save Branch'}
+            </button>
+          </div>
+        </form>
+
+      </div>
+
+      <style>{`
+        .branch-form-overlay {
+            position: fixed;
+            top: 0;
+            left: 0;
+            right: 0;
+            bottom: 0;
+            background: rgba(23, 21, 21, 0.5);
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            z-index: 1000;
+          }
+
+          .branch-form-modal {
+            background: #666;
+            border-radius: 8px;
+            padding: 2rem;
+            max-width: 500px;
+            width: 90%;
+            box-shadow: 0 2px 10px rgba(0, 0, 0, 0.2);
+          }
+
+          .branch-form-modal h2 {
+            margin-top: 0;
+            margin-bottom: 1.5rem;
+          }
+
+          .form-actions {
+            display: flex;
+            gap: 1rem;
+            margin-top: 2rem;
+          }
+
+          .form-actions .btn {
+            flex: 1;
+          }
+
+          .error-message {
+            color: #dc3545;
+            margin: 1rem 0;
+            padding: 0.75rem;
+            background: #f8d7da;
+            border-radius: 4px;
+          }
+
+          /* QR Code Styles */
+          .generated-qrcodes-section {
+            margin-top: 2rem;
+            width: 100%;
+            grid-column: 1 / -1;
+          }
+
+          .generated-qrcodes-section h3 {
+            margin-bottom: 1.5rem;
+          }
+
+          .qrcode-list {
+            display: grid;
+            grid-template-columns: repeat(auto-fill, minmax(350px, 1fr));
+            gap: 2rem;
+          }
+
+          .qrcode-card {
+            background: white;
+            border: 1px solid #ddd;
+            border-radius: 8px;
+            padding: 1.5rem;
+            box-shadow: 0 1px 3px rgba(0, 0, 0, 0.1);
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+          }
+
+          .qrcode-header {
+            width: 100%;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            margin-bottom: 1rem;
+            padding-bottom: 1rem;
+            border-bottom: 1px solid #eee;
+          }
+
+          .qrcode-header h4 {
+            margin: 0;
+            font-size: 1rem;
+          }
+
+          .validity-badge {
+            padding: 0.35rem 0.75rem;
+            border-radius: 20px;
+            font-size: 0.8rem;
+            font-weight: 500;
+          }
+
+          .validity-badge.valid {
+            background: #d4edda;
+            color: #155724;
+          }
+
+          .validity-badge.expired {
+            background: #f8d7da;
+            color: #721c24;
+          }
+
+          .qrcode-image {
+            margin: 1rem 0;
+            padding: 1rem;
+            background: #f8f9fa;
+            border-radius: 8px;
+          }
+
+          .qrcode-image img {
+            width: 250px;
+            height: 250px;
+            border: 2px solid #e9ecef;
+            border-radius: 4px;
+          }
+
+          .setup-code-display {
+            width: 100%;
+            margin: 1rem 0;
+          }
+
+          .setup-code-display label {
+            display: block;
+            font-size: 0.9rem;
+            font-weight: 600;
+            margin-bottom: 0.5rem;
+            color: #333;
+          }
+
+          .code-with-copy {
+            display: flex;
+            gap: 0.5rem;
+            align-items: center;
+          }
+
+          .setup-code-display code {
+            flex: 1;
+            background: #f8f9fa;
+            padding: 0.75rem;
+            border-radius: 4px;
+            font-family: 'Monaco', 'Menlo', 'Ubuntu Mono', monospace;
+            font-size: 1rem;
+            letter-spacing: 2px;
+            text-align: center;
+            border: 1px solid #dee2e6;
+          }
+
+          .btn-copy {
+            padding: 0.5rem 1rem;
+            background: #007bff;
+            color: white;
+            border: none;
+            border-radius: 4px;
+            cursor: pointer;
+            font-size: 0.9rem;
+            transition: background 0.2s;
+          }
+
+          .btn-copy:hover {
+            background: #0056b3;
+          }
+
+          .qrcode-actions {
+            width: 100%;
+            margin: 1rem 0;
+          }
+
+          .qrcode-actions .btn {
+            width: 100%;
+          }
+
+          .qrcode-info {
+            width: 100%;
+            font-size: 0.85rem;
+            color: #666;
+            text-align: center;
+            margin-top: 1rem;
+            padding-top: 1rem;
+            border-top: 1px solid #eee;
+          }
+
+          .qrcode-info p {
+            margin: 0.25rem 0;
+          }
+
+          .qrcode-info strong {
+            color: #333;
+        }
+      `}</style>
+    </div>
+  );
+};
+
+export default ServerManagement;

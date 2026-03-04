@@ -7,13 +7,14 @@ import LicenseCountdownBadge from '@/components/LicenseCountdownBadge';
 import { useNotification } from '@/components/NotificationProvider';
 
 export default function Tables() {
-  const { currentUser, storage } = useStore();
+  const { currentUser, storage, currentBranch } = useStore();
   const { notify } = useNotification();
   const [tables, setTables] = useState<Table[]>([]);
   const [showCreateModal, setShowCreateModal] = useState(false);
   const [showEditModal, setShowEditModal] = useState(false);
   const [selectedTable, setSelectedTable] = useState<Table | null>(null);
   const [loading, setLoading] = useState(true);
+  const [selectedForDelete, setSelectedForDelete] = useState<Set<string>>(new Set());
 
   useEffect(() => {
     loadTables();
@@ -23,7 +24,24 @@ export default function Tables() {
     try {
       if (storage) {
         const data = await storage.getTables();
-        setTables(data);
+        
+        // Auto-create 10 default tables if none exist
+        if (data.length === 0 && currentBranch) {
+          console.log('[TABLES] No tables found, creating 10 default tables...');
+          for (let i = 1; i <= 10; i++) {
+            await storage.createTable({
+              number: i.toString(),
+              capacity: 4,
+              status: 'available' as const,
+              branchId: currentBranch,
+            });
+          }
+          // Reload tables after creation
+          const updatedData = await storage.getTables();
+          setTables(updatedData);
+        } else {
+          setTables(data);
+        }
       }
     } catch (error) {
       console.error('Failed to load tables:', error);
@@ -40,6 +58,7 @@ export default function Tables() {
       name: formData.get('name') as string || undefined,
       capacity: parseInt(formData.get('capacity') as string),
       status: 'available' as const,
+      branchId: currentBranch || '',
     };
 
     try {
@@ -47,13 +66,14 @@ export default function Tables() {
         const newTable = await storage.createTable(tableData);
         
         // Log table create
-        if (storage && currentUser) {
+        if (storage && currentUser && currentBranch) {
           await storage.createActivityLog({
             category: 'table',
             action: 'create',
             description: `Tambah meja baru: Meja ${tableData.number}`,
             userId: currentUser.id,
             userName: currentUser.username,
+            branchId: currentBranch,
             details: {
               tableId: newTable.id,
               tableNumber: tableData.number,
@@ -90,7 +110,7 @@ export default function Tables() {
     };
 
     try {
-      if (storage) {
+      if (storage && currentBranch) {
         const oldTable = { ...selectedTable };
         await storage.updateTable(selectedTable.id, tableData);
         
@@ -102,6 +122,7 @@ export default function Tables() {
             description: `Update meja: Meja ${tableData.number}`,
             userId: currentUser.id,
             userName: currentUser.username,
+            branchId: currentBranch,
             details: {
               tableId: selectedTable.id,
               tableNumber: tableData.number,
@@ -130,7 +151,7 @@ export default function Tables() {
 
     try {
       const table = tables.find(t => t.id === id);
-      if (storage) {
+      if (storage && currentBranch) {
         await storage.deleteTable(id);
         
         // Log table delete
@@ -141,6 +162,7 @@ export default function Tables() {
             description: `Hapus meja: Meja ${table.number}`,
             userId: currentUser.id,
             userName: currentUser.username,
+            branchId: currentBranch,
             details: {
               tableId: id,
               tableNumber: table.number,
@@ -161,9 +183,62 @@ export default function Tables() {
     }
   };
 
+  const handleBulkDelete = async () => {
+    try {
+      for (const id of selectedForDelete) {
+        const table = tables.find(t => t.id === id);
+        if (storage && currentBranch) {
+          await storage.deleteTable(id);
+          
+          // Log table delete
+          if (storage && currentUser && table) {
+            await storage.createActivityLog({
+              category: 'table',
+              action: 'delete',
+              description: `Hapus meja: Meja ${table.number}`,
+              userId: currentUser.id,
+              userName: currentUser.username,
+              branchId: currentBranch,
+              details: {
+                tableId: id,
+                tableNumber: table.number,
+                previousValue: table,
+              },
+            });
+          }
+        }
+      }
+      
+      setSelectedForDelete(new Set());
+      await loadTables();
+      notify({
+        type: 'success',
+        title: 'Berhasil',
+        message: `${selectedForDelete.size} meja telah dihapus.`,
+      });
+    } catch (error) {
+      console.error('Failed to bulk delete tables:', error);
+      notify({
+        type: 'error',
+        title: 'Hapus meja gagal',
+        message: 'Beberapa meja belum terhapus. Silakan coba ulang.',
+      });
+    }
+  };
+
+  const toggleTableSelection = (id: string) => {
+    const newSelected = new Set(selectedForDelete);
+    if (newSelected.has(id)) {
+      newSelected.delete(id);
+    } else {
+      newSelected.add(id);
+    }
+    setSelectedForDelete(newSelected);
+  };
+
   const handleStatusChange = async (table: Table, newStatus: Table['status']) => {
     try {
-      if (storage) {
+      if (storage && currentBranch) {
         await storage.updateTable(table.id, { status: newStatus });
         
         // Log table status change
@@ -174,6 +249,7 @@ export default function Tables() {
             description: `Ubah status meja ${table.number}: ${table.status} → ${newStatus}`,
             userId: currentUser.id,
             userName: currentUser.username,
+            branchId: currentBranch,
             details: {
               tableId: table.id,
               tableNumber: table.number,
@@ -242,12 +318,26 @@ export default function Tables() {
               WebkitTextFillColor: 'transparent',
             }}
           >
-            Table Management
+            Pilih Nomor Meja
           </h1>
           <p style={{ color: '#a0a0b0', fontSize: '16px' }}>Kelola meja restoran dan statusnya</p>
         </div>
         <div style={{ display: 'flex', gap: '12px', flexWrap: 'wrap', alignItems: 'center' }}>
           <LicenseCountdownBadge />
+          {selectedForDelete.size > 0 && (
+            <button 
+              className="btn btn-danger" 
+              onClick={() => {
+                if (confirm(`Hapus ${selectedForDelete.size} meja?`)) {
+                  handleBulkDelete();
+                }
+              }}
+              style={{ display: 'flex', alignItems: 'center', gap: '8px' }}
+            >
+              <Trash2 size={18} />
+              Hapus ({selectedForDelete.size})
+            </button>
+          )}
           <button className="btn btn-primary" onClick={() => setShowCreateModal(true)}>
             <Plus size={18} />
             Tambah Meja
@@ -285,6 +375,7 @@ export default function Tables() {
         {tables.length > 0 ? (
           tables.map((table) => {
             const { bg, color, icon: Icon } = getStatusColor(table.status);
+            const isSelected = selectedForDelete.has(table.id);
             return (
               <motion.div
                 key={table.id}
@@ -293,8 +384,8 @@ export default function Tables() {
                 className="card"
                 style={{
                   padding: '24px',
-                  background: bg,
-                  border: `2px solid ${color}`,
+                  background: isSelected ? 'rgba(255, 107, 107, 0.2)' : bg,
+                  border: `2px solid ${isSelected ? '#ff6b6b' : color}`,
                   position: 'relative',
                   cursor: 'pointer',
                   transition: 'transform 0.2s',
@@ -307,20 +398,33 @@ export default function Tables() {
                 }}
               >
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'start', marginBottom: '16px' }}>
-                  <div>
-                    <h3 style={{ fontSize: '24px', fontWeight: 800, color, marginBottom: '4px' }}>
-                      {table.number}
-                    </h3>
-                    {table.name && (
-                      <p style={{ color: '#a0a0b0', fontSize: '14px' }}>{table.name}</p>
-                    )}
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '12px', flex: 1 }}>
+                    <input
+                      type="checkbox"
+                      checked={isSelected}
+                      onChange={() => toggleTableSelection(table.id)}
+                      style={{
+                        width: '20px',
+                        height: '20px',
+                        cursor: 'pointer',
+                        accentColor: '#ff6b6b',
+                      }}
+                    />
+                    <div>
+                      <h3 style={{ fontSize: '24px', fontWeight: 800, color: isSelected ? '#ff6b6b' : color, marginBottom: '4px' }}>
+                        {table.number}
+                      </h3>
+                      {table.name && (
+                        <p style={{ color: '#a0a0b0', fontSize: '14px' }}>{table.name}</p>
+                      )}
+                    </div>
                   </div>
-                  <Icon size={24} color={color} />
+                  <Icon size={24} color={isSelected ? '#ff6b6b' : color} />
                 </div>
 
                 <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '16px' }}>
-                  <Users size={16} color={color} />
-                  <span style={{ color, fontSize: '14px', fontWeight: 600 }}>
+                  <Users size={16} color={isSelected ? '#ff6b6b' : color} />
+                  <span style={{ color: isSelected ? '#ff6b6b' : color, fontSize: '14px', fontWeight: 600 }}>
                     {table.capacity} Kursi
                   </span>
                 </div>
@@ -333,8 +437,8 @@ export default function Tables() {
                     style={{
                       width: '100%',
                       background: 'var(--bg-primary)',
-                      border: `1px solid ${color}`,
-                      color: color,
+                      border: `1px solid ${isSelected ? '#ff6b6b' : color}`,
+                      color: isSelected ? '#ff6b6b' : color,
                       fontSize: '12px',
                       padding: '8px',
                     }}

@@ -35,7 +35,7 @@ export default function UserGuide() {
         >
           <img
             src="/Logo.gif"
-            alt="Noxtiz POS"
+            alt="Ingat Kasir"
             style={{
               width: '120px',
               height: '120px',
@@ -57,7 +57,7 @@ export default function UserGuide() {
           User Guide
         </h1>
         <p style={{ color: '#a0a0b0', fontSize: '18px' }}>
-          Panduan lengkap penggunaan Noxtiz POS System
+          Panduan lengkap penggunaan Ingat Kasir System
         </p>
       </div>
 
@@ -75,7 +75,7 @@ export default function UserGuide() {
               1. Login ke Sistem
             </h3>
             <ol style={{ paddingLeft: '24px', lineHeight: '1.8', color: '#a0a0b0' }}>
-              <li>Buka aplikasi Noxtiz POS</li>
+              <li>Buka aplikasi Ingat Kasir</li>
               <li>Masukkan <strong>Email</strong> dan <strong>Password</strong> yang diberikan admin</li>
               <li>Klik tombol <strong>"Masuk"</strong></li>
               <li>Jika belum punya akun, klik <strong>"Belum punya akun? Daftar"</strong> untuk membuat akun baru</li>

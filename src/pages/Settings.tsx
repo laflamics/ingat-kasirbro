@@ -6,6 +6,8 @@ import { useNotification } from '@/components/NotificationProvider';
 import { ensureProcessPolyfill } from '@/polyfills/process';
 import { formatLicenseInfo } from '@/lib/licenseUtils';
 import LicenseCountdownBadge from '@/components/LicenseCountdownBadge';
+import { Capacitor } from '@capacitor/core';
+import { checkForUpdate, downloadAndInstallAPK, getCurrentVersion } from '@/lib/appUpdater';
 
 export default function Settings() {
   const {
@@ -40,9 +42,14 @@ export default function Settings() {
     receiptHeader: '',
     receiptFooter: '',
     autoSyncIntervalHours: 6,
+    printerEnabled: false,
+    printerType: 'thermal' as 'thermal' | 'inkjet' | 'web',
+    printReceiptOnCheckout: true,
   });
   const [isSaving, setIsSaving] = useState(false);
   const [licenseCodeInput, setLicenseCodeInput] = useState('');
+  const [availablePrinters, setAvailablePrinters] = useState<any[]>([]);
+  const [isScanning, setIsScanning] = useState(false);
   
   // Update state
   const [updateStatus, setUpdateStatus] = useState<'idle' | 'checking' | 'available' | 'not-available' | 'downloading' | 'downloaded' | 'error'>('idle');
@@ -50,6 +57,12 @@ export default function Settings() {
   const [updateError, setUpdateError] = useState<string>('');
   const [downloadProgress, setDownloadProgress] = useState(0);
   const [appVersion, setAppVersion] = useState<string>('');
+  
+  // Android update state
+  const [androidUpdateChecking, setAndroidUpdateChecking] = useState(false);
+  const [androidUpdateInfo, setAndroidUpdateInfo] = useState<any>(null);
+  const [androidUpdateError, setAndroidUpdateError] = useState<string>('');
+  
   const formatSyncTime = (value?: string) =>
     value ? new Date(value).toLocaleString('id-ID', { dateStyle: 'medium', timeStyle: 'short' }) : 'Belum pernah sinkron';
   const autoSyncOptions = [1, 3, 6, 12, 24];
@@ -146,9 +159,61 @@ export default function Settings() {
         receiptHeader: settings.receiptHeader || '',
         receiptFooter: settings.receiptFooter || '',
         autoSyncIntervalHours: settings.autoSyncIntervalHours ?? 6,
+        printerEnabled: settings.printerEnabled ?? false,
+        printerType: settings.printerType ?? 'thermal',
+        printReceiptOnCheckout: settings.printReceiptOnCheckout ?? true,
       });
     }
   }, [settings]);
+
+  // Scan for available Bluetooth printers
+  const scanBluetoothPrinters = async () => {
+    setIsScanning(true);
+    try {
+      const bluetoothNav = navigator as any;
+      if (!bluetoothNav.bluetooth) {
+        notify({
+          type: 'error',
+          title: 'Bluetooth tidak tersedia',
+          message: 'Browser Anda tidak mendukung Web Bluetooth API',
+        });
+        return;
+      }
+
+      const device = await bluetoothNav.bluetooth.requestDevice({
+        filters: [
+          { namePrefix: 'printer' },
+          { namePrefix: 'pt' },
+          { namePrefix: 'star' },
+        ],
+        optionalServices: ['generic_access'],
+      });
+
+      if (device) {
+        const newPrinter = {
+          name: device.name || 'Unknown Printer',
+          address: device.id,
+          uuid: device.id,
+        };
+        setAvailablePrinters([...availablePrinters, newPrinter]);
+        notify({
+          type: 'success',
+          title: 'Printer Ditemukan',
+          message: `Printer "${newPrinter.name}" berhasil ditambahkan.`,
+        });
+      }
+    } catch (error) {
+      if ((error as Error).name !== 'NotAllowedError') {
+        notify({
+          type: 'error',
+          title: 'Scan Printer Gagal',
+          message: 'Error scanning printer: ' + (error as Error).message,
+        });
+      }
+    } finally {
+      setIsScanning(false);
+    }
+  };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -212,6 +277,10 @@ export default function Settings() {
         receiptHeader: formData.receiptHeader,
         receiptFooter: formData.receiptFooter,
         autoSyncIntervalHours: formData.autoSyncIntervalHours,
+        printerEnabled: formData.printerEnabled,
+        printerType: formData.printerType,
+        bluetoothPrinters: availablePrinters,
+        printReceiptOnCheckout: formData.printReceiptOnCheckout,
       });
 
       notify({
@@ -265,6 +334,63 @@ export default function Settings() {
         type: 'error',
         title: 'Sinkronisasi gagal',
         message,
+      });
+    }
+  };
+
+  // Android update check handler
+  const handleAndroidUpdateCheck = async () => {
+    setAndroidUpdateChecking(true);
+    setAndroidUpdateError('');
+    setAndroidUpdateInfo(null);
+    
+    try {
+      const result = await checkForUpdate();
+      
+      if (result.error) {
+        setAndroidUpdateError(result.error);
+      } else if (result.hasUpdate && result.versionInfo) {
+        setAndroidUpdateInfo(result.versionInfo);
+        notify({
+          type: 'success',
+          title: 'Update Tersedia!',
+          message: `Versi ${result.versionInfo.version} tersedia untuk diunduh.`,
+        });
+      } else {
+        notify({
+          type: 'success',
+          title: 'Sudah Update',
+          message: 'Aplikasi sudah menggunakan versi terbaru.',
+        });
+      }
+    } catch (error) {
+      const errorMsg = error instanceof Error ? error.message : 'Gagal mengecek update';
+      setAndroidUpdateError(errorMsg);
+      notify({
+        type: 'error',
+        title: 'Cek Update Gagal',
+        message: errorMsg,
+      });
+    } finally {
+      setAndroidUpdateChecking(false);
+    }
+  };
+
+  const handleAndroidUpdateDownload = async () => {
+    if (!androidUpdateInfo) return;
+    
+    try {
+      await downloadAndInstallAPK(androidUpdateInfo.downloadUrl);
+      notify({
+        type: 'success',
+        title: 'Download Dimulai',
+        message: 'APK akan diunduh. Setelah selesai, install update.',
+      });
+    } catch (error) {
+      notify({
+        type: 'error',
+        title: 'Download Gagal',
+        message: 'Gagal mengunduh update. Silakan coba lagi.',
       });
     }
   };
@@ -736,6 +862,125 @@ export default function Settings() {
           </div>
         </motion.div>
 
+        {/* Printer Settings */}
+        <motion.div
+          initial={{ opacity: 0, y: 20 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ delay: 0.35 }}
+          className="card"
+          style={{ marginBottom: '24px' }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: '12px', marginBottom: '24px' }}>
+            <Receipt size={24} color="#ffa500" />
+            <h2 style={{ fontSize: '20px', fontWeight: 600 }}>Pengaturan Printer</h2>
+          </div>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
+            <div>
+              <label style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '14px', fontWeight: 500, cursor: 'pointer' }}>
+                <input
+                  type="checkbox"
+                  checked={formData.printerEnabled}
+                  onChange={(e) => setFormData({ ...formData, printerEnabled: e.target.checked })}
+                  style={{ width: '18px', height: '18px', cursor: 'pointer' }}
+                />
+                Aktifkan Printer
+              </label>
+            </div>
+
+            {formData.printerEnabled && (
+              <>
+                <div>
+                  <label style={{ display: 'block', marginBottom: '8px', fontSize: '14px', fontWeight: 500 }}>
+                    Jenis Printer
+                  </label>
+                  <select
+                    className="input"
+                    value={formData.printerType}
+                    onChange={(e) => setFormData({ ...formData, printerType: e.target.value as any })}
+                  >
+                    <option value="thermal">Thermal Printer (58mm)</option>
+                    <option value="inkjet">Inkjet Printer</option>
+                    <option value="web">Web Print</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '14px', fontWeight: 500, cursor: 'pointer' }}>
+                    <input
+                      type="checkbox"
+                      checked={formData.printReceiptOnCheckout}
+                      onChange={(e) => setFormData({ ...formData, printReceiptOnCheckout: e.target.checked })}
+                      style={{ width: '18px', height: '18px', cursor: 'pointer' }}
+                    />
+                    Print Receipt Otomatis saat Checkout
+                  </label>
+                </div>
+
+                {/* Hide Bluetooth printer on desktop/Electron - only show on mobile */}
+                {(navigator as any).bluetooth && (
+                  <div>
+                    <label style={{ display: 'block', marginBottom: '8px', fontSize: '14px', fontWeight: 500 }}>
+                      Printers Bluetooth yang Terdeteksi
+                    </label>
+                    <button
+                      type="button"
+                      onClick={scanBluetoothPrinters}
+                      disabled={isScanning}
+                      className="btn btn-secondary"
+                      style={{ marginBottom: '12px' }}
+                    >
+                      {isScanning ? 'Mencari...' : 'Scan Bluetooth Printer'}
+                    </button>
+
+                    {availablePrinters.length > 0 && (
+                      <div style={{ background: 'var(--bg-secondary)', borderRadius: '8px', padding: '12px', marginBottom: '12px' }}>
+                        {availablePrinters.map((printer, idx) => (
+                          <div
+                            key={idx}
+                            style={{
+                              padding: '8px',
+                              marginBottom: idx < availablePrinters.length - 1 ? '8px' : 0,
+                              borderBottom: idx < availablePrinters.length - 1 ? '1px solid var(--border-color)' : 'none',
+                              display: 'flex',
+                              justifyContent: 'space-between',
+                              alignItems: 'center',
+                            }}
+                          >
+                            <span style={{ fontSize: '14px' }}>{printer.name}</span>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setAvailablePrinters(availablePrinters.filter((_, i) => i !== idx));
+                              }}
+                              style={{
+                                background: '#ff6b6b',
+                                border: 'none',
+                                color: 'white',
+                                padding: '4px 8px',
+                                borderRadius: '4px',
+                                cursor: 'pointer',
+                                fontSize: '12px',
+                              }}
+                            >
+                              Hapus
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    <p style={{ color: '#a0a0b0', fontSize: '12px' }}>
+                      {availablePrinters.length === 0
+                        ? 'Belum ada printer Bluetooth yang terdeteksi. Klik "Scan Bluetooth Printer" untuk mencari.'
+                        : `${availablePrinters.length} printer Bluetooth terdeteksi`}
+                    </p>
+                  </div>
+                )}
+              </>
+            )}
+          </div>
+        </motion.div>
+
         {/* Security Settings */}
         <motion.div
           initial={{ opacity: 0, y: 20 }}
@@ -827,7 +1072,7 @@ export default function Settings() {
                   onClick={async () => {
                     try {
                       setUpdateStatus('downloading');
-                      await window.electronAPI.update.download();
+                      await window.electronAPI?.update?.download();
                     } catch (error) {
                       setUpdateStatus('error');
                       setUpdateError('Gagal mendownload update');
@@ -883,7 +1128,7 @@ export default function Settings() {
                   type="button"
                   className="btn btn-primary"
                   onClick={() => {
-                    window.electronAPI.update.install();
+                    window.electronAPI?.update?.install();
                   }}
                   style={{ width: 'fit-content' }}
                 >
@@ -912,7 +1157,7 @@ export default function Settings() {
                   setUpdateStatus('checking');
                   setUpdateError('');
                   setUpdateInfo(null);
-                  await window.electronAPI.update.check();
+                  await window.electronAPI?.update?.check();
                 } catch (error) {
                   setUpdateStatus('error');
                   setUpdateError('Gagal mengecek update');
@@ -923,6 +1168,120 @@ export default function Settings() {
             >
               <RefreshCw size={18} />
               {updateStatus === 'checking' ? 'Mengecek...' : 'Cek Update Sekarang'}
+            </button>
+          </div>
+        </motion.div>
+      )}
+
+      {/* Android Update Section */}
+      {Capacitor.getPlatform() === 'android' && (
+        <motion.div
+          initial={{ opacity: 0, y: 20 }}
+          animate={{ opacity: 1, y: 0 }}
+          className="card"
+          style={{ marginTop: '32px' }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: '12px', marginBottom: '20px' }}>
+            <Download size={24} style={{ color: 'var(--accent-color)' }} />
+            <div>
+              <h2 style={{ fontSize: '20px', fontWeight: 700, marginBottom: '4px' }}>Update Aplikasi</h2>
+              <p style={{ color: '#a0a0b0', fontSize: '14px' }}>
+                Versi saat ini: <strong>{getCurrentVersion()}</strong>
+              </p>
+            </div>
+          </div>
+
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
+            {/* Checking Status */}
+            {androidUpdateChecking && (
+              <div style={{ display: 'flex', alignItems: 'center', gap: '12px', padding: '12px', background: 'var(--bg-secondary)', borderRadius: '8px' }}>
+                <RefreshCw size={20} className="spin" style={{ animation: 'spin 1s linear infinite' }} />
+                <span>Mengecek update...</span>
+              </div>
+            )}
+
+            {/* Update Available */}
+            {!androidUpdateChecking && androidUpdateInfo && (
+              <div style={{ padding: '16px', background: 'linear-gradient(135deg, rgba(0, 255, 136, 0.1), rgba(0, 212, 255, 0.1))', borderRadius: '8px', border: '1px solid var(--accent-color)' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '12px', marginBottom: '12px' }}>
+                  <CheckCircle size={20} style={{ color: 'var(--accent-color)' }} />
+                  <strong>Update Tersedia!</strong>
+                </div>
+                <p style={{ marginBottom: '8px', color: '#e0e0e0' }}>
+                  Versi <strong>{androidUpdateInfo.version}</strong> • {androidUpdateInfo.releaseDate}
+                </p>
+                
+                {/* Changelog */}
+                {androidUpdateInfo.changelog && androidUpdateInfo.changelog.length > 0 && (
+                  <div style={{ marginBottom: '12px', padding: '12px', background: 'rgba(0, 0, 0, 0.3)', borderRadius: '6px' }}>
+                    <p style={{ fontSize: '13px', fontWeight: 600, marginBottom: '8px', color: 'var(--accent-color)' }}>
+                      Yang Baru:
+                    </p>
+                    <ul style={{ listStyle: 'none', padding: 0, margin: 0 }}>
+                      {androidUpdateInfo.changelog.map((item: string, index: number) => (
+                        <li key={index} style={{ fontSize: '12px', color: '#a0a0b0', marginBottom: '4px', paddingLeft: '16px', position: 'relative' }}>
+                          <span style={{ position: 'absolute', left: 0, color: 'var(--accent-color)' }}>•</span>
+                          {item}
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+
+                {/* Force Update Warning */}
+                {androidUpdateInfo.forceUpdate && (
+                  <div style={{ padding: '12px', background: 'rgba(255, 107, 107, 0.1)', border: '1px solid rgba(255, 107, 107, 0.3)', borderRadius: '6px', marginBottom: '12px', display: 'flex', alignItems: 'center', gap: '12px' }}>
+                    <AlertCircle size={18} color="#ff6b6b" />
+                    <p style={{ fontSize: '12px', color: '#ff6b6b', margin: 0 }}>
+                      Update wajib diinstall untuk melanjutkan.
+                    </p>
+                  </div>
+                )}
+
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={handleAndroidUpdateDownload}
+                  style={{ width: '100%', justifyContent: 'center' }}
+                >
+                  <Download size={18} />
+                  Download Update
+                </button>
+              </div>
+            )}
+
+            {/* Error */}
+            {!androidUpdateChecking && androidUpdateError && (
+              <div style={{ padding: '16px', background: 'rgba(255, 107, 107, 0.1)', borderRadius: '8px', border: '1px solid #ff6b6b' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '12px', marginBottom: '12px' }}>
+                  <AlertCircle size={20} style={{ color: '#ff6b6b' }} />
+                  <strong style={{ color: '#ff6b6b' }}>Gagal Cek Update</strong>
+                </div>
+                <p style={{ color: '#e0e0e0', fontSize: '13px', whiteSpace: 'pre-line', marginBottom: '12px' }}>
+                  {androidUpdateError}
+                </p>
+                <div style={{ padding: '12px', background: 'rgba(0, 0, 0, 0.3)', borderRadius: '6px', fontSize: '12px', color: '#a0a0b0' }}>
+                  <p style={{ marginBottom: '8px', fontWeight: 600 }}>Solusi:</p>
+                  <ul style={{ margin: 0, paddingLeft: '20px' }}>
+                    <li>Pastikan ada koneksi internet</li>
+                    <li>File version.json harus di-upload ke server</li>
+                    <li>Server harus support HTTPS dan CORS</li>
+                    <li>Coba lagi beberapa saat</li>
+                  </ul>
+                </div>
+              </div>
+            )}
+
+            {/* Manual Check Button */}
+            <button
+              type="button"
+              className="btn btn-secondary"
+              onClick={handleAndroidUpdateCheck}
+              disabled={androidUpdateChecking}
+              style={{ width: '100%', justifyContent: 'center' }}
+            >
+              <RefreshCw size={18} />
+              {androidUpdateChecking ? 'Mengecek...' : 'Cek Update Sekarang'}
             </button>
           </div>
         </motion.div>

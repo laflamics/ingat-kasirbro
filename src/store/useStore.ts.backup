@@ -1,0 +1,1468 @@
+import { create } from 'zustand';
+import type {
+  User,
+  Product,
+  Category,
+  Order,
+  AppSettings,
+  StorageType,
+  SyncReport,
+  StorageSnapshot,
+  LicensePlanType,
+  LicenseStatusState,
+  AccountProfile,
+  Branch,
+  SyncEvent,
+} from '@/types';
+import { initializeStorage, getStorage, resetStorage } from '@/storage';
+import { RedisStorage } from '@/storage/redis';
+import type { IStorage } from '@/storage/base';
+import { getLocalReceiptLogo, setLocalReceiptLogo } from '@/storage/receiptLogo';
+import { getDeviceProfile } from '@/lib/device';
+import {
+  saveLicenseRecord,
+  fetchLicenseRecord,
+  appendLicenseLog,
+  syncUserLicenseToUpstash,
+  type LicenseRecord,
+} from '@/lib/licenseStore';
+import {
+  generateAnalyticsBatch,
+  filterTodaysOrders,
+  validateBatch,
+} from '@/lib/batchAnalytics';
+import {
+  saveBatchToOwnerRedis,
+  testOwnerRedisConnection,
+} from '@/lib/batchSender';
+
+let autoSyncTimer: number | null = null;
+let batchSyncTimer: number | null = null;
+
+const applyLocalReceiptLogo = (settings: AppSettings): AppSettings => {
+  if (settings.storageType === 'redis') {
+    return {
+      ...settings,
+      receiptLogo: getLocalReceiptLogo(),
+    };
+  }
+  return settings;
+};
+
+const sanitizeSettingsPayload = (settings: Partial<AppSettings>, target: StorageType): Partial<AppSettings> => {
+  if (target === 'redis') {
+    const { receiptLogo, ...rest } = settings;
+    return rest;
+  }
+  return settings;
+};
+
+const TRIAL_DURATION_DAYS = 7;
+
+const getLicenseDurationDays = (type: LicensePlanType): number => {
+  switch (type) {
+    case 'trial':
+    case 'weekly':
+      return 7;
+    case 'monthly':
+      return 30;
+    case 'yearly':
+      return 365;
+    case 'lifetime':
+      return 365 * 30;
+    default:
+      return 7;
+  }
+};
+
+const isLifetimePlan = (type: LicensePlanType) => type === 'lifetime';
+
+const buildLicenseRecord = (
+  code: string,
+  type: LicensePlanType,
+  status: LicenseRecord['status'],
+  deviceId: string,
+  expiresAt: string | undefined,
+  account: AccountProfile
+): LicenseRecord => {
+  const now = new Date().toISOString();
+  return {
+    code,
+    type,
+    status,
+    durationDays: getLicenseDurationDays(type),
+    createdAt: now,
+    updatedAt: now,
+    activatedAt: status === 'active' ? now : undefined,
+    expiresAt,
+    deviceId,
+    accountName: account.accountId,
+    outletName: account.outletName,
+    ownerName: account.ownerName,
+    ownerEmail: account.ownerEmail,
+    ownerPhone: account.ownerPhone,
+    staff: account.staff,
+    lastSyncedAt: now,
+  };
+};
+
+interface AppState {
+  // Storage
+  storage: IStorage | null;
+  storageType: StorageType;
+  isInitialized: boolean;
+
+  // Current User
+  currentUser: User | null;
+
+  // Data
+  users: User[];
+  products: Product[];
+  categories: Category[];
+  orders: Order[];
+  settings: AppSettings;
+  isSyncing: boolean;
+  lastSyncReport: SyncReport | null;
+  syncError: string | null;
+
+  // Cart
+  cart: Array<{
+    productId: string;
+    productName: string;
+    quantity: number;
+    price: number;
+  }>;
+
+  // Multi-Branch & Sync
+  currentBranch: string | null; // Branch ID yang dipilih user
+  branches: Branch[];
+  syncQueue: SyncEvent[]; // Pending sync events
+  syncListeners: Map<string, Set<Function>>; // Event listeners by entity type
+  
+  // Actions
+  initialize: (settings?: AppSettings) => Promise<void>;
+  switchStorage: (type: StorageType, redisUrl?: string, redisToken?: string) => Promise<void>;
+  syncNow: () => Promise<void>;
+  setCurrentUser: (user: User | null) => void;
+  
+  // Branch Management
+  setCurrentBranch: (branchId: string) => void;
+  loadBranches: () => Promise<void>;
+  getUserBranches: (userId: string) => Promise<Branch[]>;
+  createBranch: (branch: Omit<Branch, 'id' | 'createdAt'>) => Promise<Branch>;
+  updateBranch: (id: string, branch: Partial<Branch>) => Promise<Branch>;
+  deleteBranch: (id: string) => Promise<void>;
+  
+  // Event Subscription
+  subscribeToDelta: (entity: string, callback: (event: SyncEvent) => void) => () => void;
+  unsubscribeFromDelta: (entity: string, callback: (event: SyncEvent) => void) => void;
+  getSyncEvents: (since: number) => SyncEvent[];
+  
+  login: (username: string, password?: string) => Promise<User | null>;
+
+  // Users
+  loadUsers: () => Promise<void>;
+  createUser: (user: Omit<User, 'id' | 'createdAt'>) => Promise<User>;
+  updateUser: (id: string, user: Partial<User>) => Promise<User>;
+  deleteUser: (id: string) => Promise<void>;
+
+  // Products
+  loadProducts: () => Promise<void>;
+  createProduct: (product: Omit<Product, 'id' | 'createdAt' | 'updatedAt'>) => Promise<Product>;
+  updateProduct: (id: string, product: Partial<Product>) => Promise<Product>;
+  deleteProduct: (id: string) => Promise<void>;
+
+  // Categories
+  loadCategories: () => Promise<void>;
+  createCategory: (category: Omit<Category, 'id'>) => Promise<Category>;
+  updateCategory: (id: string, category: Partial<Category>) => Promise<Category>;
+  deleteCategory: (id: string) => Promise<void>;
+
+  // Orders
+  loadOrders: () => Promise<void>;
+  createOrder: (order: Omit<Order, 'id' | 'createdAt'>) => Promise<Order>;
+  updateOrder: (id: string, order: Partial<Order>) => Promise<Order>;
+  deleteOrder: (id: string) => Promise<void>;
+
+  // Cart
+  addToCart: (product: Product, quantity?: number) => void;
+  removeFromCart: (productId: string) => void;
+  updateCartQuantity: (productId: string, quantity: number) => void;
+  clearCart: () => void;
+
+  // Settings
+  loadSettings: () => Promise<void>;
+  updateSettings: (settings: Partial<AppSettings>) => Promise<void>;
+
+  // License
+  licenseStatus: LicenseStatusState;
+  licenseType?: LicensePlanType;
+  licenseExpiresAt?: string;
+  licenseMessage?: string;
+  isLicenseModalOpen: boolean;
+  isLicenseRequesting: boolean;
+  ensureLicense: () => Promise<void>;
+  refreshLicenseStatus: (options?: { force?: boolean }) => Promise<void>;
+  activateLicenseCode: (code: string) => Promise<void>;
+  initializeBatchSync: (redisUrl: string, redisToken: string, userId: string) => Promise<void>;
+  scheduleBatchSync: (userId: string) => void;
+
+}
+
+export const useStore = create<AppState>((set, get) => {
+  const pushLocalToRedis = async (options: { silent?: boolean } = {}): Promise<SyncReport | null> => {
+    const { storage, settings } = get();
+    if (!storage) throw new Error('Storage belum siap');
+    if (settings.storageType !== 'local') {
+      return null;
+    }
+    if (!settings.redisUrl || !settings.redisToken) {
+      throw new Error('Redis URL & token belum diisi');
+    }
+
+    if (!options.silent) {
+      set({ isSyncing: true, syncError: null });
+    }
+
+    try {
+      const redisStorage = new RedisStorage(settings.redisUrl, settings.redisToken);
+      await redisStorage.initialize();
+      const snapshot = await storage.exportSnapshot();
+      const report = await redisStorage.importSnapshot(snapshot);
+      const updatedSettings = await storage.updateSettings({
+        lastSyncedAt: new Date().toISOString(),
+        lastSyncDirection: 'local_to_redis',
+      });
+      set({
+        settings: applyLocalReceiptLogo(updatedSettings),
+        lastSyncReport: report,
+        syncError: null,
+      });
+      return report;
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      console.error('Sinkronisasi gagal:', error);
+      set({ syncError: message });
+      throw error;
+    } finally {
+      if (!options.silent) {
+        set({ isSyncing: false });
+      }
+    }
+  };
+
+  const shouldForceLicenseModal = (status: LicenseStatusState, expiresAt?: string) => {
+    if (status === 'revoked' || status === 'expired') return true;
+    if (!expiresAt) return status === 'unknown';
+    return new Date(expiresAt).getTime() <= Date.now();
+  };
+
+  const syncLicenseStateFromSettings = (settings: AppSettings) => {
+    const status = settings.licenseStatus || 'unknown';
+    set({
+      licenseStatus: status,
+      licenseType: settings.licenseType,
+      licenseExpiresAt: settings.licenseExpiresAt,
+      licenseMessage: settings.licenseMessage,
+      isLicenseModalOpen: shouldForceLicenseModal(status, settings.licenseExpiresAt),
+    });
+  };
+
+  // Sync license from currentUser (per-owner license)
+  const syncLicenseStateFromCurrentUser = (currentUser: User | null) => {
+    if (!currentUser) {
+      set({
+        licenseStatus: 'unknown',
+        licenseType: undefined,
+        licenseExpiresAt: undefined,
+        licenseMessage: undefined,
+        isLicenseModalOpen: false,
+      });
+      return;
+    }
+
+    // For owner role, check owner's personal license
+    if (currentUser.role === 'owner') {
+      const status = currentUser.licenseStatus || 'unknown';
+      set({
+        licenseStatus: status,
+        licenseType: undefined, // Will be fetched from license service if needed
+        licenseExpiresAt: currentUser.licenseExpiresAt,
+        licenseMessage: undefined,
+        isLicenseModalOpen: shouldForceLicenseModal(status, currentUser.licenseExpiresAt),
+      });
+    } else {
+      // For non-owner roles, fallback to device settings
+      const settings = get().settings;
+      syncLicenseStateFromSettings(settings);
+    }
+  };
+
+  const persistLicenseSettings = async (payload: Partial<AppSettings>) => {
+    const storage = get().storage;
+    if (!storage) {
+      console.warn('Storage belum siap untuk simpan license state');
+      return;
+    }
+    await storage.updateSettings(payload);
+    const merged = applyLocalReceiptLogo({
+      ...get().settings,
+      ...payload,
+    });
+    set({ settings: merged });
+    syncLicenseStateFromSettings(merged);
+  };
+
+  const buildAccountProfile = (): AccountProfile => {
+    const { settings, users } = get();
+    const PLACEHOLDER_EMAIL = 'admin@noxtiz.com';
+    const PLACEHOLDER_ID = 'admin-1';
+
+    const nonPlaceholderUsers = users.filter(
+      (user) => !(user.email === PLACEHOLDER_EMAIL && user.id === PLACEHOLDER_ID)
+    );
+    const staffSource = nonPlaceholderUsers.length > 0 ? nonPlaceholderUsers : users;
+
+    const adminUser =
+      staffSource.find((user) => user.role === 'admin') ||
+      staffSource.find((user) => user.role === 'owner');
+    const ownerUser = adminUser || staffSource[0] || null;
+
+    const normalizedCompany = settings.companyName?.trim() || '';
+    const ownerEmailLocalPart = ownerUser?.email ? ownerUser.email.split('@')[0] : undefined;
+    const fallbackAccountId =
+      normalizedCompany || ownerUser?.username || ownerEmailLocalPart || 'default';
+
+    return {
+      accountId: fallbackAccountId,
+      outletName: normalizedCompany || ownerUser?.name || ownerUser?.username || fallbackAccountId,
+      ownerName: ownerUser?.name || ownerUser?.username || normalizedCompany || fallbackAccountId,
+      ownerEmail: ownerUser?.email || undefined,
+      ownerPhone: ownerUser?.phone,
+      staff: staffSource.map((user) => ({
+        userId: user.id,
+        role: user.role,
+        name: user.name || user.username,
+        username: user.username,
+      })),
+    };
+  };
+
+  const syncPendingTrialWithServer = async () => {
+    const { settings } = get();
+    if (
+      !settings.licensePendingSync ||
+      !settings.licenseCode ||
+      settings.licenseStatus !== 'trial'
+    ) {
+      return;
+    }
+    const device = getDeviceProfile();
+    const account = buildAccountProfile();
+    const expiresAt =
+      settings.licenseExpiresAt ||
+      new Date(Date.now() + TRIAL_DURATION_DAYS * 86400000).toISOString();
+    const record = buildLicenseRecord(
+      settings.licenseCode,
+      'trial',
+      'active',
+      device.deviceId,
+      expiresAt,
+      account
+    );
+    try {
+      await saveLicenseRecord(record);
+      await persistLicenseSettings({
+        licensePendingSync: false,
+        licenseLastSyncedAt: record.lastSyncedAt,
+        licenseMessage: 'Trial aktif.',
+      });
+    } catch (error) {
+      console.warn('Sync trial ke server gagal:', error);
+    }
+  };
+
+  const issueTrial = async (preferOnline: boolean) => {
+    const device = getDeviceProfile();
+    const account = buildAccountProfile();
+    
+    // Generate license code dari email user pertama langsung (normalized)
+    // Key format: license:<email> (bukan TRIAL- prefix)
+    if (!account.ownerEmail) {
+      throw new Error('Email owner diperlukan untuk membuat license');
+    }
+    const code = account.ownerEmail.toLowerCase().trim();
+    const expiresAt = new Date(Date.now() + TRIAL_DURATION_DAYS * 86400000).toISOString();
+    const record = buildLicenseRecord(
+      code,
+      'trial',
+      'trial',
+      device.deviceId,
+      expiresAt,
+      account
+    );
+    let pendingSync = false;
+    if (preferOnline) {
+      try {
+        await saveLicenseRecord(record);
+      } catch (error) {
+        pendingSync = true;
+        console.warn('Trial online gagal sync ke server:', error);
+      }
+    } else {
+      pendingSync = true;
+      try {
+        await saveLicenseRecord(record);
+        pendingSync = false;
+      } catch {
+        // tetap pending
+      }
+    }
+    await persistLicenseSettings({
+      licenseCode: code,
+      licenseToken: code,
+      licenseType: 'trial',
+      licenseStatus: 'trial',
+      licenseExpiresAt: expiresAt,
+      licenseDeviceId: device.deviceId,
+      licenseMessage: pendingSync
+        ? 'Trial aktif offline. Akan sync otomatis ketika online.'
+        : 'Trial aktif.',
+      licensePendingSync: pendingSync,
+      licenseLastSyncedAt: pendingSync ? undefined : new Date().toISOString(),
+    });
+  };
+
+  const requestTrial = async () => {
+    await issueTrial(true);
+  };
+
+  const startOfflineTrial = async () => {
+    await issueTrial(false);
+  };
+
+  const scheduleAutoSync = () => {
+    if (typeof window === 'undefined') return;
+    if (autoSyncTimer) {
+      window.clearInterval(autoSyncTimer);
+      autoSyncTimer = null;
+    }
+    const settings = get().settings;
+    if (settings.storageType !== 'local') {
+      return;
+    }
+    if (!settings.redisUrl || !settings.redisToken) {
+      return;
+    }
+    const intervalHours = settings.autoSyncIntervalHours ?? 6;
+    if (!intervalHours || intervalHours <= 0) return;
+
+    const intervalMs = Math.max(intervalHours, 1) * 60 * 60 * 1000;
+    autoSyncTimer = window.setInterval(() => {
+      pushLocalToRedis({ silent: true }).catch(error => {
+        console.debug('Auto sync skip:', error);
+      });
+    }, intervalMs);
+  };
+
+  const scheduleBatchSync = () => {
+    if (typeof window === 'undefined') return;
+    if (batchSyncTimer) {
+      window.clearInterval(batchSyncTimer);
+      batchSyncTimer = null;
+    }
+
+    const { settings, orders, products, users } = get();
+    const device = getDeviceProfile();
+    const account = buildAccountProfile();
+
+    // Check if owner Redis is configured
+    const ownerRedisUrl = (import.meta as any).env?.VITE_OWNER_UPSTASH_URL;
+    const ownerRedisToken = (import.meta as any).env?.VITE_OWNER_UPSTASH_TOKEN;
+
+    if (!ownerRedisUrl || !ownerRedisToken) {
+      console.debug('[batch] Owner Redis not configured, batch sync disabled');
+      return;
+    }
+
+    // Test connection first
+    testOwnerRedisConnection()
+      .then((connected) => {
+        if (!connected) {
+          console.warn('[batch] Owner Redis connection failed');
+          return;
+        }
+        console.debug('[batch] Owner Redis connected, scheduling daily batch');
+      })
+      .catch((err) => {
+        console.warn('[batch] Owner Redis test failed:', err);
+      });
+
+    // Schedule batch at 01:00 (1 AM) daily
+    const scheduleNextBatch = () => {
+      const now = new Date();
+      const next = new Date(now);
+      next.setDate(next.getDate() + 1);
+      next.setHours(1, 0, 0, 0);
+
+      const delayMs = next.getTime() - now.getTime();
+      console.debug(`[batch] Next batch scheduled in ${Math.round(delayMs / 1000)}s at ${next.toISOString()}`);
+
+      batchSyncTimer = window.setTimeout(async () => {
+        try {
+          console.debug('[batch] Generating daily analytics batch...');
+
+          // Transform orders to batchAnalytics format, then filter today's
+          const transformedOrders: import('@/lib/batchAnalytics').Order[] = orders
+            .filter((order) => order.items && order.items.length > 0)
+            .map((order) => ({
+              id: order.id,
+              itemsCount: order.items!.length,
+              totalAmount: order.total,
+              paymentMethod: order.paymentMethod || 'cash',
+              createdAt: order.createdAt,
+              items: order.items!.map((item) => ({
+                productId: item.productId,
+                quantity: item.quantity,
+                price: item.price,
+              })),
+            }));
+
+          const todaysOrders = filterTodaysOrders(transformedOrders);
+
+          // Generate batch
+          const batch = generateAnalyticsBatch(
+            todaysOrders,
+            products,
+            users,
+            device.deviceId,
+            account.outletName
+          );
+
+          // Validate
+          validateBatch(batch);
+
+          // Send to owner Redis
+          const result = await saveBatchToOwnerRedis(batch);
+
+          if (result.success) {
+            console.debug('[batch] ✅ Batch sent successfully:', result.batchId);
+          } else {
+            console.warn('[batch] ❌ Batch send failed:', result.error);
+          }
+        } catch (err) {
+          console.error('[batch] Error generating/sending batch:', err);
+        } finally {
+          // Schedule next batch
+          scheduleNextBatch();
+        }
+      }, delayMs);
+    };
+
+    scheduleNextBatch();
+  };
+
+  return {
+  storage: null,
+  storageType: 'local',
+  isInitialized: false,
+  isSyncing: false,
+  currentUser: null,
+  users: [],
+  products: [],
+  categories: [],
+  orders: [],
+  settings: {
+    storageType: 'local',
+    taxRate: 0.1,
+    taxDisplayMode: 'include_hide',
+    currency: 'IDR',
+    companyName: 'Ingat Kasir',
+    storeName: 'Toko Saya',
+    storeAddress: '',
+    storePhone: '',
+    voidPin: '',
+  },
+  lastSyncReport: null,
+  syncError: null,
+  cart: [],
+  
+  // Multi-Branch & Sync
+  currentBranch: null,
+  branches: [],
+  syncQueue: [],
+  syncListeners: new Map(),
+  
+  licenseStatus: 'unknown',
+  licenseType: undefined,
+  licenseExpiresAt: undefined,
+  licenseMessage: undefined,
+  isLicenseModalOpen: false,
+  isLicenseRequesting: false,
+
+  initialize: async (settings?: AppSettings) => {
+    try {
+      console.log('[INIT] Initializing storage...');
+      const currentSettings = settings || get().settings;
+      
+      // VALIDATION: Jika storage type adalah Redis, URL & token WAJIB ada
+      if (currentSettings.storageType === 'redis' && (!currentSettings.redisUrl || !currentSettings.redisToken)) {
+        throw new Error('Redis URL dan token wajib diisi untuk storage type Redis');
+      }
+      
+      console.log('[INIT] Storage type:', currentSettings.storageType);
+      const storage = await initializeStorage(currentSettings);
+      const loadedSettings = applyLocalReceiptLogo(await storage.getSettings());
+
+      set({
+        storage,
+        storageType: loadedSettings.storageType,
+        settings: loadedSettings,
+        isInitialized: true,
+        isSyncing: false,
+        lastSyncReport: null,
+        syncError: null,
+      });
+      syncLicenseStateFromSettings(loadedSettings);
+
+      // Restore login state from localStorage
+      if (typeof window !== 'undefined' && window.localStorage) {
+        try {
+          const savedUser = localStorage.getItem('catatan-harianku-current-user');
+          if (savedUser) {
+            const userData = JSON.parse(savedUser);
+            console.log('[INIT] Restoring user from localStorage:', userData.email);
+            // Set current user from saved data
+            set({ currentUser: userData as User });
+            
+            // Initialize batch sync if user has owner analytics credentials
+            if (userData.ownerRedisUrl && userData.ownerRedisToken) {
+              try {
+                const { initializeBatchSync, scheduleBatchSync } = get();
+                await initializeBatchSync(userData.ownerRedisUrl, userData.ownerRedisToken, userData.id);
+                scheduleBatchSync(userData.id);
+                console.log('[INIT] Analytics sync restored');
+              } catch (syncErr) {
+                console.warn('[INIT] Batch sync initialization failed (non-blocking):', syncErr);
+              }
+            }
+          }
+        } catch (error) {
+          console.warn('[INIT] Failed to restore login state:', error);
+          localStorage.removeItem('catatan-harianku-current-user');
+          set({ currentUser: null });
+        }
+      }
+
+      // Load initial data
+      console.log('[INIT] Loading initial data...');
+      await Promise.all([
+        get().loadUsers(),
+        get().loadProducts(),
+        get().loadCategories(),
+        get().loadOrders(),
+      ]);
+
+      scheduleAutoSync();
+      scheduleBatchSync();
+      
+      console.log('[INIT] ✅ Storage initialized successfully');
+      
+      await get().ensureLicense().catch((error) => {
+        console.warn('[INIT] License check failed (non-blocking):', error);
+      });
+    } catch (error) {
+      console.error('[INIT] ❌ Storage initialization failed:', error);
+      set({ isInitialized: false, storage: null });
+      throw error instanceof Error ? error : new Error('Gagal menginisialisasi storage');
+    }
+  },
+
+  switchStorage: async (type: StorageType, redisUrl?: string, redisToken?: string) => {
+    try {
+      console.log('[STORAGE] Switching storage:', { type, hasRedisUrl: !!redisUrl, hasRedisToken: !!redisToken });
+      
+      const currentStorage = get().storage;
+      const currentSettings = get().settings;
+      const previousType = currentSettings.storageType;
+      
+      // VALIDATION: Jika switch ke Redis, URL & token WAJIB ada
+      if (type === 'redis' && (!redisUrl || !redisToken)) {
+        throw new Error('Redis URL dan token wajib diisi untuk switch ke server');
+      }
+      
+      // VALIDATION: Test Redis connection sebelum switch
+      if (type === 'redis') {
+        console.log('[STORAGE] Testing Redis connection...');
+        try {
+          const testStorage = new RedisStorage(redisUrl!, redisToken!);
+          await testStorage.initialize();
+          console.log('[STORAGE] ✅ Redis connection test passed');
+        } catch (testError) {
+          console.error('[STORAGE] ❌ Redis connection test failed:', testError);
+          throw new Error(`Koneksi ke server Redis gagal: ${testError instanceof Error ? testError.message : 'Unknown error'}`);
+        }
+      }
+      
+      const redisChanged =
+        type === 'redis' &&
+        (!!redisUrl && !!redisToken) &&
+        (redisUrl !== currentSettings.redisUrl || redisToken !== currentSettings.redisToken);
+
+      let snapshot: StorageSnapshot | null = null;
+      if (currentStorage && (previousType !== type || redisChanged)) {
+        console.log('[STORAGE] Exporting snapshot from current storage...');
+        snapshot = await currentStorage.exportSnapshot();
+      }
+
+      resetStorage();
+
+      const newSettings: AppSettings = {
+        ...currentSettings,
+        storageType: type,
+        redisUrl,
+        redisToken,
+      };
+
+      if (type === 'redis') {
+        setLocalReceiptLogo(currentSettings.receiptLogo || getLocalReceiptLogo());
+      }
+
+      console.log('[STORAGE] Initializing new storage...');
+      const storage = await initializeStorage(newSettings);
+
+      if (snapshot) {
+        console.log('[STORAGE] Importing snapshot to new storage...');
+        const report = await storage.importSnapshot(snapshot);
+        set({ lastSyncReport: report });
+      } else {
+        set({ lastSyncReport: null });
+      }
+
+      const syncedAt = snapshot ? new Date().toISOString() : currentSettings.lastSyncedAt;
+
+      const updatedSettings = await storage.updateSettings(
+        sanitizeSettingsPayload(
+          {
+            ...currentSettings,
+            storageType: type,
+            redisUrl,
+            redisToken,
+            lastSyncedAt: syncedAt,
+            lastSyncDirection: snapshot
+              ? type === 'redis'
+                ? 'local_to_redis'
+                : 'redis_to_local'
+              : currentSettings.lastSyncDirection,
+          },
+          type
+        )
+      );
+
+      const mergedUpdatedSettings = applyLocalReceiptLogo(updatedSettings);
+
+      set({
+        storage,
+        storageType: mergedUpdatedSettings.storageType,
+        settings: mergedUpdatedSettings,
+      });
+
+      console.log('[STORAGE] Loading data from new storage...');
+      await Promise.all([
+        get().loadUsers(),
+        get().loadProducts(),
+        get().loadCategories(),
+        get().loadOrders(),
+      ]);
+
+      set({ isInitialized: true });
+      scheduleAutoSync();
+      
+      console.log('[STORAGE] ✅ Storage switched successfully to:', type);
+      
+      await get().ensureLicense().catch((error) => {
+        console.warn('[STORAGE] License check failed after storage switch (non-blocking):', error);
+      });
+    } catch (error) {
+      console.error('[STORAGE] ❌ Storage switch failed:', error);
+      // Reset storage state on error
+      resetStorage();
+      set({ storage: null, isInitialized: false });
+      throw error instanceof Error ? error : new Error('Gagal mengganti storage');
+    }
+  },
+
+  syncNow: async () => {
+    await pushLocalToRedis();
+  },
+
+  setCurrentUser: (user: User | null) => {
+    set({ currentUser: user });
+    // Sync license from currentUser (per-owner license)
+    syncLicenseStateFromCurrentUser(user);
+    // Persist login state to localStorage
+    if (typeof window !== 'undefined' && window.localStorage) {
+      if (user) {
+        localStorage.setItem('catatan-harianku-current-user', JSON.stringify({
+          id: user.id,
+          email: user.email,
+          username: user.username,
+          name: user.name,
+          role: user.role,
+          permissions: user.permissions,
+          isActive: user.isActive,
+          ownerRedisUrl: user.ownerRedisUrl,
+          ownerRedisToken: user.ownerRedisToken,
+          licenseCode: user.licenseCode,
+          licenseStatus: user.licenseStatus,
+          licenseExpiresAt: user.licenseExpiresAt
+        }));
+      } else {
+        localStorage.removeItem('catatan-harianku-current-user');
+      }
+    }
+  },
+
+  login: async (email: string, password?: string) => {
+    try {
+      console.log('[AUTH] Login attempt:', { email, hasPassword: !!password });
+      
+      // STEP 1: AUTH WAJIB via Upstash Redis (terpusat)
+      // Tidak boleh fallback ke local storage untuk auth
+      console.log('[AUTH] Authenticating via Upstash Redis...');
+      const { authenticateWithRedis } = await import('@/lib/redisAuth');
+      const redisUser = await authenticateWithRedis(email);
+      
+      if (redisUser) {
+        console.log('[AUTH] ✅ Upstash Redis authentication successful:', redisUser.email);
+        
+        // Set current user
+        set({ currentUser: redisUser });
+        
+        // Update license settings
+        await persistLicenseSettings(redisUser.licenseData);
+        
+        // Initialize batch analytics sync
+        scheduleBatchSync();
+        
+        console.log('[AUTH] ✅ Login successful for user:', redisUser.email);
+        return redisUser;
+      }
+      
+      // STEP 2: Auth gagal di Upstash Redis
+      // Throw error langsung - JANGAN fallback ke local storage
+      console.log('[AUTH] ❌ Upstash Redis authentication failed');
+      throw new Error('Email tidak ditemukan di sistem. Silakan hubungi administrator.');
+      
+    } catch (error) {
+      console.error('[AUTH] ❌ Login error:', error);
+      throw error instanceof Error ? error : new Error('Login gagal. Silakan coba lagi.');
+    }
+      
+      console.log('[DEBUG] Login successful for user:', currentUser.email);
+      return currentUser;
+    } catch (error) {
+      console.error('Login error:', error);
+      throw error;
+    }
+  },
+
+  loadUsers: async () => {
+    const storage = get().storage;
+    if (!storage) {
+      console.warn('Storage not initialized, initializing...');
+      await get().initialize();
+      const newStorage = get().storage;
+      if (!newStorage) {
+        throw new Error('Failed to initialize storage');
+      }
+      const users = await newStorage.getUsers();
+      set({ users });
+      return;
+    }
+    const users = await storage.getUsers();
+    console.log('[DEBUG] Loaded users from storage:', users.map(u => ({ 
+      email: u.email, 
+      isActive: u.isActive, 
+      hasPassword: !!u.password,
+      id: u.id,
+      username: u.username
+    })));
+    set({ users });
+  },
+
+  createUser: async (user) => {
+    const storage = get().storage;
+    if (!storage) throw new Error('Storage not initialized');
+    
+    // Validasi email harus unique (case-insensitive)
+    if (!user.email || !user.email.trim()) {
+      throw new Error('Email wajib diisi');
+    }
+    
+    const emailLower = user.email.toLowerCase().trim();
+    await get().loadUsers();
+    const existingUsers = get().users;
+    
+    // Untuk create user baru, cukup cek apakah email sudah digunakan
+    // (user baru belum punya id, jadi tidak perlu cek id)
+    const emailExists = existingUsers.some(
+      u => u.email.toLowerCase() === emailLower
+    );
+    
+    if (emailExists) {
+      throw new Error('Email sudah digunakan. Silakan gunakan email lain.');
+    }
+    
+    // Normalize email (lowercase, trim)
+    const normalizedUser = {
+      ...user,
+      email: emailLower,
+    };
+    
+    // 1. Simpan user ke storage yang dipilih (local atau Redis User mereka) - untuk AUTH
+    const newUser = await storage.createUser(normalizedUser);
+    await get().loadUsers();
+    
+    // 2. Sync user/license data ke Global Redis (License Server) - untuk TRACKING
+    // Catatan: Global Redis selalu di-write, tidak peduli storage type apa (local atau redis)
+    // Global Redis TIDAK dipakai untuk auth, hanya untuk license management & tracking
+    const device = getDeviceProfile();
+    const account = buildAccountProfile();
+    const { settings } = get();
+    
+    // Pastikan ownerEmail selalu ada - kalau tidak ada di account, pakai email dari user baru
+    const ownerEmail = account.ownerEmail || newUser.email;
+    
+    try {
+      const syncResult = await syncUserLicenseToUpstash({
+        deviceId: device.deviceId,
+        accountId: account.accountId,
+        outletName: account.outletName,
+        ownerName: account.ownerName || newUser.username,
+        ownerPhone: account.ownerPhone,
+        ownerEmail: ownerEmail,
+        ownerAddress: (newUser as any).address, // Pass address for affiliate tracking
+        ownerCity: (newUser as any).city, // Pass city for affiliate tracking
+        affiliateCode: (newUser as any).affiliateCode, // Pass affiliate code for tracking
+        staff: account.staff,
+        licenseCode: settings.licenseCode,
+        licenseStatus: settings.licenseStatus as 'trial' | 'active' | 'expired' | 'revoked' | undefined,
+        licenseType: settings.licenseType,
+        licenseExpiresAt: settings.licenseExpiresAt,
+      });
+      
+      // Update status lisensi lokal jika sync berhasil dan ada trial baru
+      if (syncResult && syncResult.isNew && syncResult.licenseCode) {
+        await persistLicenseSettings({
+          licenseCode: syncResult.licenseCode,
+          licenseToken: syncResult.licenseCode,
+          licenseType: 'trial',
+          licenseStatus: 'trial',
+          licenseExpiresAt: syncResult.expiresAt,
+          licenseDeviceId: device.deviceId,
+          licenseMessage: 'Trial 7 hari aktif.',
+          licensePendingSync: false,
+          licenseLastSyncedAt: new Date().toISOString(),
+        });
+      }
+    } catch (err) {
+      console.warn('[createUser] Sync ke Global Redis gagal (akan retry saat online):', err);
+    }
+    
+    return newUser;
+  },
+
+  updateUser: async (id, user) => {
+    const storage = get().storage;
+    if (!storage) throw new Error('Storage not initialized');
+    
+    // Validasi email harus unique (case-insensitive) jika email diubah
+    if (user.email) {
+      const emailLower = user.email.toLowerCase().trim();
+      await get().loadUsers();
+      const existingUsers = get().users;
+      
+      const emailExists = existingUsers.some(
+        u => u.email.toLowerCase() === emailLower && u.id !== id
+      );
+      
+      if (emailExists) {
+        throw new Error('Email sudah digunakan. Silakan gunakan email lain.');
+      }
+      
+      // Normalize email (lowercase, trim)
+      user = {
+        ...user,
+        email: emailLower,
+      };
+    }
+    
+    const updated = await storage.updateUser(id, user);
+    await get().loadUsers();
+    return updated;
+  },
+
+  deleteUser: async (id) => {
+    const storage = get().storage;
+    if (!storage) throw new Error('Storage not initialized');
+    await storage.deleteUser(id);
+    await get().loadUsers();
+  },
+
+  loadProducts: async () => {
+    const storage = get().storage;
+    if (!storage) return;
+    const products = await storage.getProducts();
+    set({ products });
+  },
+
+  createProduct: async (product) => {
+    const storage = get().storage;
+    if (!storage) throw new Error('Storage not initialized');
+    const newProduct = await storage.createProduct(product);
+    await get().loadProducts();
+    return newProduct;
+  },
+
+  updateProduct: async (id, product) => {
+    const storage = get().storage;
+    if (!storage) throw new Error('Storage not initialized');
+    const updated = await storage.updateProduct(id, product);
+    await get().loadProducts();
+    return updated;
+  },
+
+  deleteProduct: async (id) => {
+    const storage = get().storage;
+    if (!storage) throw new Error('Storage not initialized');
+    await storage.deleteProduct(id);
+    await get().loadProducts();
+  },
+
+  loadCategories: async () => {
+    const storage = get().storage;
+    if (!storage) return;
+    const categories = await storage.getCategories();
+    set({ categories });
+  },
+
+  createCategory: async (category) => {
+    const storage = get().storage;
+    if (!storage) throw new Error('Storage not initialized');
+    const newCategory = await storage.createCategory(category);
+    await get().loadCategories();
+    return newCategory;
+  },
+
+  updateCategory: async (id, category) => {
+    const storage = get().storage;
+    if (!storage) throw new Error('Storage not initialized');
+    const updated = await storage.updateCategory(id, category);
+    await get().loadCategories();
+    return updated;
+  },
+
+  deleteCategory: async (id) => {
+    const storage = get().storage;
+    if (!storage) throw new Error('Storage not initialized');
+    await storage.deleteCategory(id);
+    await get().loadCategories();
+  },
+
+  loadOrders: async () => {
+    const storage = get().storage;
+    if (!storage) return;
+    const orders = await storage.getOrders();
+    set({ orders });
+  },
+
+  createOrder: async (order) => {
+    const storage = get().storage;
+    if (!storage) throw new Error('Storage not initialized');
+    const newOrder = await storage.createOrder(order);
+    await get().loadOrders();
+    get().clearCart();
+    return newOrder;
+  },
+
+  updateOrder: async (id, order) => {
+    const storage = get().storage;
+    if (!storage) throw new Error('Storage not initialized');
+    const updated = await storage.updateOrder(id, order);
+    await get().loadOrders();
+    return updated;
+  },
+
+  deleteOrder: async (id) => {
+    const storage = get().storage;
+    if (!storage) throw new Error('Storage not initialized');
+    await storage.deleteOrder(id);
+    await get().loadOrders();
+  },
+
+  addToCart: (product, quantity = 1) => {
+    const cart = get().cart;
+    const existing = cart.find(item => item.productId === product.id);
+    if (existing) {
+      get().updateCartQuantity(product.id, existing.quantity + quantity);
+    } else {
+      set({
+        cart: [
+          ...cart,
+          {
+            productId: product.id,
+            productName: product.name,
+            quantity,
+            price: product.price,
+          },
+        ],
+      });
+    }
+  },
+
+  removeFromCart: (productId) => {
+    set({ cart: get().cart.filter(item => item.productId !== productId) });
+  },
+
+  updateCartQuantity: (productId, quantity) => {
+    if (quantity <= 0) {
+      get().removeFromCart(productId);
+      return;
+    }
+    set({
+      cart: get().cart.map(item =>
+        item.productId === productId ? { ...item, quantity } : item
+      ),
+    });
+  },
+
+  clearCart: () => {
+    set({ cart: [] });
+  },
+
+  // ========== BRANCH MANAGEMENT ==========
+  setCurrentBranch: (branchId: string) => {
+    set({ currentBranch: branchId });
+    localStorage.setItem('noxtiz-pos-current-branch', branchId);
+  },
+
+  getUserBranches: async (userId: string): Promise<Branch[]> => {
+    const storage = get().storage;
+    if (!storage) {
+      console.warn('Storage not initialized');
+      return [];
+    }
+
+    try {
+      // Try to get branches from storage (if API exists)
+      if ('getUserBranches' in storage && typeof storage.getUserBranches === 'function') {
+        const branches = await (storage.getUserBranches as (userId: string) => Promise<Branch[]>)(userId);
+        return branches || [];
+      }
+
+      // Fallback: load all branches and filter by user
+      const allBranches = get().branches;
+      if (allBranches && allBranches.length > 0) {
+        return allBranches.filter((b) => b.ownerId === userId || b.managers?.includes(userId));
+      }
+
+      return [];
+    } catch (error) {
+      console.error('Error fetching user branches:', error);
+      return [];
+    }
+  },
+
+  loadBranches: async () => {
+    const storage = get().storage;
+    if (!storage) {
+      console.warn('Storage not initialized');
+      return;
+    }
+    // TODO: Implement loadBranches when storage API ready
+    // For now, keep branches empty or load from mock
+    set({ branches: [] });
+  },
+
+  createBranch: async (_branch: Omit<Branch, 'id' | 'createdAt'>): Promise<Branch> => {
+    const storage = get().storage;
+    if (!storage) throw new Error('Storage not initialized');
+    // TODO: Implement createBranch when storage API ready
+    throw new Error('Branch management not yet implemented in storage');
+  },
+
+  updateBranch: async (_id: string, _branch: Partial<Branch>): Promise<Branch> => {
+    const storage = get().storage;
+    if (!storage) throw new Error('Storage not initialized');
+    // TODO: Implement updateBranch when storage API ready
+    throw new Error('Branch management not yet implemented in storage');
+  },
+
+  deleteBranch: async (_id: string) => {
+    const storage = get().storage;
+    if (!storage) throw new Error('Storage not initialized');
+    // TODO: Implement deleteBranch when storage API ready
+    throw new Error('Branch management not yet implemented in storage');
+  },
+
+  // ========== EVENT SUBSCRIPTION & SYNC ==========
+  subscribeToDelta: (entity: string, callback: (event: SyncEvent) => void) => {
+    const listeners = get().syncListeners;
+    if (!listeners.has(entity)) {
+      listeners.set(entity, new Set());
+    }
+    listeners.get(entity)!.add(callback);
+
+    // Return unsubscribe function
+    return () => {
+      const set = listeners.get(entity);
+      if (set) {
+        set.delete(callback);
+      }
+    };
+  },
+
+  unsubscribeFromDelta: (entity: string, callback: (event: SyncEvent) => void) => {
+    const listeners = get().syncListeners;
+    const set = listeners.get(entity);
+    if (set) {
+      set.delete(callback);
+    }
+  },
+
+  getSyncEvents: (since: number) => {
+    const queue = get().syncQueue;
+    return queue.filter((event) => event.timestamp >= since);
+  },
+
+  loadSettings: async () => {
+    const storage = get().storage;
+    if (!storage) return;
+    const settings = applyLocalReceiptLogo(await storage.getSettings());
+    set({ settings });
+    syncLicenseStateFromSettings(settings);
+  },
+
+  updateSettings: async (newSettings) => {
+    const storage = get().storage;
+    if (!storage) throw new Error('Storage not initialized');
+    if (typeof newSettings.receiptLogo !== 'undefined') {
+      setLocalReceiptLogo(newSettings.receiptLogo || '');
+    }
+    const targetType = get().settings.storageType;
+    const payload = sanitizeSettingsPayload(newSettings, targetType);
+    const updated = await storage.updateSettings(payload);
+    const merged = applyLocalReceiptLogo(updated);
+    set({ settings: merged });
+    syncLicenseStateFromSettings(merged);
+    scheduleAutoSync();
+  },
+
+  ensureLicense: async () => {
+    const { settings } = get();
+    const device = getDeviceProfile();
+    
+    // 1. Cek dulu di Redis apakah sudah ada user account record
+    try {
+      const { fetchUserAccountRecord } = await import('@/lib/licenseStore');
+      const { currentUser } = get();
+      
+      if (!currentUser?.email) {
+        console.log('[ensureLicense] No current user email, skipping Redis check');
+        throw new Error('No current user');
+      }
+      
+      const existing = await fetchUserAccountRecord(currentUser.email);
+      
+      if (existing) {
+        // 2. Kalau sudah ada → baca license status & cek expired
+        console.log('[ensureLicense] User account ditemukan di Redis, membaca license status');
+        
+        if (existing.licenseCode) {
+          const licenseRecord = await fetchLicenseRecord(existing.licenseCode);
+          
+          if (licenseRecord) {
+            // Update local settings dari Redis
+            const isLifetime = isLifetimePlan(licenseRecord.type);
+            const expires = licenseRecord.expiresAt 
+              ? new Date(licenseRecord.expiresAt) 
+              : null;
+            const isExpired = !isLifetime && expires && expires.getTime() <= Date.now();
+            
+            await persistLicenseSettings({
+              licenseCode: licenseRecord.code,
+              licenseToken: licenseRecord.code,
+              licenseType: licenseRecord.type,
+              licenseStatus: isExpired ? 'expired' : (licenseRecord.status === 'trial' ? 'trial' : licenseRecord.status as LicenseStatusState),
+              licenseExpiresAt: licenseRecord.expiresAt,
+              licenseDeviceId: licenseRecord.deviceId,
+              licenseMessage: isExpired 
+                ? 'Trial sudah habis. Silakan aktivasi lisensi.' 
+                : isLifetime
+                ? 'Lisensi lifetime aktif.'
+                : licenseRecord.status === 'trial'
+                ? 'Trial 7 hari aktif.'
+                : 'Lisensi aktif.',
+              licensePendingSync: false,
+              licenseLastSyncedAt: licenseRecord.lastSyncedAt || new Date().toISOString(),
+            });
+            
+            // Jika expired, trigger overlay (lifetime tidak akan expired)
+            if (isExpired) {
+              set({ isLicenseModalOpen: true });
+            }
+            return;
+          }
+        }
+      }
+    } catch (error) {
+      console.warn('[ensureLicense] Gagal baca dari Redis, lanjut ke trial lokal:', error);
+    }
+    
+    // 3. Kalau ga ada di Redis → write otomatis (trial)
+    // Tapi cek dulu apakah local settings sudah punya license valid
+    if (settings.licenseStatus && settings.licenseStatus !== 'revoked') {
+      if (settings.licenseExpiresAt) {
+        const expires = new Date(settings.licenseExpiresAt);
+        if (expires.getTime() > Date.now()) {
+          syncLicenseStateFromSettings(settings);
+          // Sync ke Redis juga
+          const account = buildAccountProfile();
+          const { syncUserLicenseToUpstash } = await import('@/lib/licenseStore');
+          syncUserLicenseToUpstash({
+            deviceId: device.deviceId,
+            accountId: account.accountId,
+            outletName: account.outletName,
+            ownerName: account.ownerName,
+            ownerPhone: account.ownerPhone,
+            ownerEmail: account.ownerEmail,
+            staff: account.staff,
+            licenseCode: settings.licenseCode,
+            licenseStatus: settings.licenseStatus as 'trial' | 'active' | 'expired' | 'revoked' | undefined,
+            licenseType: settings.licenseType,
+            licenseExpiresAt: settings.licenseExpiresAt,
+          }).catch((err) => console.warn('Sync ke Redis gagal:', err));
+          return;
+        }
+      }
+    }
+    
+    // 4. Kalau local juga ga ada → request trial baru
+    await requestTrial();
+  },
+
+  refreshLicenseStatus: async ({ force = false } = {}) => {
+    const { settings } = get();
+    await syncPendingTrialWithServer();
+    if (!settings.licenseCode) return;
+    if (!force && settings.licenseLastSyncedAt) {
+      const last = new Date(settings.licenseLastSyncedAt);
+      if (Date.now() - last.getTime() < 3 * 60 * 60 * 1000) {
+        return;
+      }
+    }
+    try {
+      const record = await fetchLicenseRecord(settings.licenseCode);
+      if (!record) return;
+      const mappedStatus: LicenseStatusState =
+        record.status === 'unused'
+          ? 'unknown'
+          : (record.status as LicenseStatusState);
+      await persistLicenseSettings({
+        licenseStatus: mappedStatus,
+        licenseType: record.type,
+        licenseExpiresAt: record.expiresAt,
+        licenseDeviceId: record.deviceId,
+        licenseMessage:
+          record.status === 'revoked'
+            ? 'Lisensi dicabut oleh admin.'
+            : undefined,
+        licensePendingSync: false,
+        licenseLastSyncedAt: record.lastSyncedAt || new Date().toISOString(),
+      });
+    } catch (error) {
+      console.warn('Refresh license gagal:', error);
+    }
+  },
+
+  activateLicenseCode: async (code: string) => {
+    if (!code) {
+      throw new Error('Kode lisensi wajib diisi');
+    }
+    set({ isLicenseRequesting: true });
+    try {
+      const device = getDeviceProfile();
+      const account = buildAccountProfile();
+      const record = await fetchLicenseRecord(code);
+      if (!record) {
+        throw new Error('Kode lisensi tidak ditemukan');
+      }
+      if (record.status === 'revoked') {
+        throw new Error('Lisensi ini sudah dicabut');
+      }
+      if (
+        record.status === 'active' &&
+        record.deviceId &&
+        record.deviceId !== device.deviceId
+      ) {
+        throw new Error('Lisensi ini terikat pada perangkat lain');
+      }
+      const now = new Date();
+      const duration =
+        record.durationDays || getLicenseDurationDays(record.type);
+      const expiresAt = isLifetimePlan(record.type)
+        ? undefined
+        : new Date(now.getTime() + duration * 86400000).toISOString();
+      const updatedRecord: LicenseRecord = {
+        ...record,
+        status: 'active',
+        deviceId: device.deviceId,
+        updatedAt: now.toISOString(),
+        activatedAt: now.toISOString(),
+        expiresAt,
+        lastSyncedAt: now.toISOString(),
+        accountName: account.accountId,
+        outletName: account.outletName,
+        staff: account.staff,
+      };
+      await saveLicenseRecord(updatedRecord);
+      await appendLicenseLog(code, {
+        event: 'activate',
+        timestamp: now.toISOString(),
+        deviceId: device.deviceId,
+      });
+      await persistLicenseSettings({
+        licenseCode: code,
+        licenseToken: code,
+        licenseType: record.type,
+        licenseStatus: 'active',
+        licenseExpiresAt: expiresAt,
+        licenseDeviceId: device.deviceId,
+        licenseMessage: `Lisensi ${record.type} aktif.`,
+        licensePendingSync: false,
+        licenseLastSyncedAt: now.toISOString(),
+      });
+    } finally {
+      set({ isLicenseRequesting: false });
+    }
+  },
+  initializeBatchSync: async (redisUrl: string, redisToken: string, userId: string) => {
+    try {
+      const redisStorage = new RedisStorage(redisUrl, redisToken);
+      await redisStorage.initialize();
+      console.log(`✅ Batch sync initialized for user: ${userId}`);
+    } catch (error) {
+      console.error('Failed to initialize batch sync:', error);
+      throw error;
+    }
+  },
+
+  scheduleBatchSync: (userId: string) => {
+  scheduleBatchSync(); // Panggil function helper yang udah ada
+},
+
+
+  };
+});
+

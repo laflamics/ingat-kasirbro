@@ -98,7 +98,7 @@ function mergeCollection<T extends { id: string }>(
 }
 
 const store = new Store({
-  name: 'noxtiz-pos-data',
+  name: 'catatan-harianku-data',
   defaults: {
     users: [],
     products: [],
@@ -109,7 +109,7 @@ const store = new Store({
         taxRate: 0.1,
         taxDisplayMode: 'include_hide',
         currency: 'IDR',
-        companyName: 'Noxtiz Culinary Lab',
+        companyName: 'Catatan Harianku',
         voidPin: '',
       },
   },
@@ -145,6 +145,9 @@ function initializeDefaults() {
 }
 
 initializeDefaults();
+
+// Export store for use in seed functions
+export { store };
 
 // Storage API
 export const storageAPI = {
@@ -276,7 +279,7 @@ export const storageAPI = {
       taxRate: 0.1,
       taxDisplayMode: 'include_hide',
       currency: 'IDR',
-      companyName: 'Noxtiz Culinary Lab',
+      companyName: 'Catatan Harianku',
       voidPin: '',
     }) as AppSettings),
   updateSettings: (settings: Partial<AppSettings>): AppSettings => {
@@ -285,7 +288,7 @@ export const storageAPI = {
       taxRate: 0.1,
       taxDisplayMode: 'include_hide',
       currency: 'IDR',
-      companyName: 'Noxtiz Culinary Lab',
+      companyName: 'Catatan Harianku',
       voidPin: '',
     }) as AppSettings;
     const updated = { ...current, ...settings };
@@ -547,6 +550,125 @@ export const storageAPI = {
     mergeAndStore('activityLogs', 'activityLogs', normalized.activityLogs);
 
     return finalizeReport(report);
+  },
+
+  // Seed functions
+  seedFashion: async (): Promise<{ success: boolean; message: string }> => {
+    try {
+      const { seedFashion } = await import('./seed');
+      return await seedFashion();
+    } catch (error) {
+      console.error('Seed fashion error:', error);
+      return { success: false, message: error instanceof Error ? error.message : 'Failed to seed fashion data' };
+    }
+  },
+
+  seedPetShop: async (): Promise<{ success: boolean; message: string }> => {
+    try {
+      const { seedPetShop } = await import('./seed');
+      return await seedPetShop();
+    } catch (error) {
+      console.error('Seed pet shop error:', error);
+      return { success: false, message: error instanceof Error ? error.message : 'Failed to seed pet shop data' };
+    }
+  },
+
+  seedToko: async (): Promise<{ success: boolean; message: string }> => {
+    try {
+      const { seedToko } = await import('./seed');
+      return await seedToko();
+    } catch (error) {
+      console.error('Seed toko error:', error);
+      return { success: false, message: error instanceof Error ? error.message : 'Failed to seed toko data' };
+    }
+  },
+
+  clearSeedData: async (): Promise<{ success: boolean; message: string }> => {
+    try {
+      const products = store.get('products', []) as Product[];
+      const categories = store.get('categories', []) as Category[];
+
+      // Define seed barcode prefixes
+      const seedPrefixes = ['CAFE', 'FASH', 'PET', 'TOKO', 'COFFEE', 'PASTRY', 'BREAD', 'SNACK', 'DESSERT'];
+      
+      // Define seed category names
+      const seedCategoryNames = [
+        'Coffee', 'Pastries', 'Breads',
+        'Pakaian Pria', 'Pakaian Wanita', 'Aksesoris',
+        'Makanan Hewan', 'Aksesoris Hewan', 'Grooming',
+        'Makanan & Minuman', 'Minuman Kemasan', 'Snack & Cemilan'
+      ];
+
+      // Filter products to delete (those with seed barcodes)
+      const productsToDelete = products.filter(p => 
+        p.barcode && seedPrefixes.some(prefix => p.barcode!.startsWith(prefix))
+      );
+
+      // Filter categories to delete (those with seed names)
+      const categoriesToDelete = categories.filter(c => 
+        seedCategoryNames.includes(c.name)
+      );
+
+      // Delete products
+      const remainingProducts = products.filter(p => !productsToDelete.includes(p));
+      store.set('products', remainingProducts);
+
+      // Delete categories
+      const remainingCategories = categories.filter(c => !categoriesToDelete.includes(c));
+      store.set('categories', remainingCategories);
+
+      const deletedCount = productsToDelete.length + categoriesToDelete.length;
+
+      return {
+        success: true,
+        message: `Berhasil menghapus ${deletedCount} item seed data (${productsToDelete.length} produk, ${categoriesToDelete.length} kategori)`
+      };
+    } catch (error) {
+      console.error('Clear seed error:', error);
+      return {
+        success: false,
+        message: error instanceof Error ? error.message : 'Gagal menghapus seed data'
+      };
+    }
+  },
+
+  clearAllData: async (): Promise<{ success: boolean; message: string }> => {
+    try {
+      const products = store.get('products', []) as Product[];
+      const categories = store.get('categories', []) as Category[];
+      const orders = store.get('orders', []) as Order[];
+      const stockMovements = store.get('stockMovements', []) as StockMovement[];
+      const tables = store.get('tables', []) as Table[];
+      const activityLogs = store.get('activityLogs', []) as ActivityLog[];
+
+      // Clear all data EXCEPT users
+      store.set('products', []);
+      store.set('categories', []);
+      store.set('orders', []);
+      store.set('stockMovements', []);
+      store.set('tables', []);
+      store.set('activityLogs', []);
+
+      const totalDeleted = products.length + categories.length + orders.length + 
+                          stockMovements.length + tables.length + activityLogs.length;
+
+      return {
+        success: true,
+        message: `Berhasil menghapus ${totalDeleted} item:\n` +
+                 `- ${products.length} produk\n` +
+                 `- ${categories.length} kategori\n` +
+                 `- ${orders.length} pesanan\n` +
+                 `- ${stockMovements.length} stock movements\n` +
+                 `- ${tables.length} meja\n` +
+                 `- ${activityLogs.length} activity logs`
+      };
+    } catch (error) {
+      console.error('Clear all data error:', error);
+      return {
+        success: false,
+        message: error instanceof Error ? error.message : 'Gagal menghapus semua data'
+      };
+    }
   },
 };
 

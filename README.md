@@ -1,160 +1,311 @@
-# Noxtiz Culinary Lab POS
+# Catatan Harianku - Multi User POS System
 
-Sistem POS (Point of Sale) untuk Culinary Lab dengan tema futuristik. Dibangun dengan Electron, React, dan TypeScript. Mendukung multi-user dan dapat berjalan di PC, tablet, dan smartphone.
+**Catatan Harianku** adalah sistem Point of Sale (POS) modern yang dirancang untuk bisnis kuliner dan retail. Aplikasi ini mendukung multi-platform (Desktop, Web, Android) dengan fitur lengkap untuk manajemen penjualan, inventory, dan analitik.
 
-## ✨ Features
+## 🚀 Fitur Utama
 
-- 🎨 **UI Futuristik** - Desain modern dengan tema Culinary Lab
-- 👥 **Multi-User** - Sistem autentikasi dengan role-based access (Admin, Manager, Cashier)
-- 💾 **Dual Storage** - Pilih antara Local Storage atau Upstash Redis (Server Online)
-- 🛒 **POS Lengkap** - Sistem kasir dengan cart, checkout, dan payment methods
-- 📦 **Manajemen Produk** - CRUD produk dengan kategori dan stok management
-- 📊 **Dashboard** - Statistik real-time dan laporan penjualan
-- 🔐 **License System** - Sistem lisensi dengan trial 7 hari
-- 📱 **Responsive** - Optimized untuk desktop, tablet, dan mobile
+### 1. **Point of Sale (POS)**
+- Interface intuitif untuk transaksi penjualan cepat
+- Search & filter produk dengan kategori
+- Keranjang belanja dengan floating button (mobile)
+- Sticky search bar untuk kemudahan akses
+- Support multiple payment methods
+- Print receipt (Bluetooth thermal printer, PDF, atau HTML)
+- Dine-in, takeaway, dan delivery mode
+- Tax calculation otomatis
+- Discount per item atau total
 
-## 🚀 Quick Start
+### 2. **Manajemen Produk**
+- CRUD produk lengkap (Create, Read, Update, Delete)
+- Kategori produk dengan color coding
+- Upload gambar produk
+- Barcode/SKU management
+- Stock tracking real-time
+- Bulk operations (import/export)
+- Quick category creation dari POS
+
+### 3. **Inventory Management**
+- Stock movement tracking (in, out, adjustment)
+- Opening stock per periode
+- Stock alerts untuk low inventory
+- Inventory reports per periode
+- Stock history per produk
+
+### 4. **Manajemen Meja (Tables)**
+- Daftar meja dengan status (available, occupied, reserved)
+- Assign order ke meja
+- Merge/split bills
+- Table turnover tracking
+
+### 5. **Order Management**
+- Daftar semua pesanan
+- Filter by status, date, payment method
+- Order details dengan item breakdown
+- Refund/void orders dengan PIN
+- Order history per customer
+
+### 6. **Customer Management**
+- Database pelanggan
+- Customer loyalty tracking
+- Purchase history
+- Contact information
+
+### 7. **Reports & Analytics**
+- Sales reports (daily, weekly, monthly, yearly)
+- Revenue analytics dengan charts
+- Top selling products
+- Payment method breakdown
+- Closing reports per shift
+- Export reports ke PDF/Excel
+
+### 8. **Owner Dashboard**
+- Multi-branch analytics
+- Real-time revenue monitoring
+- Branch comparison
+- Performance metrics
+- Remote monitoring dari cloud
+
+### 9. **User Management**
+- Multi-user dengan role-based access
+- Roles: Owner, Admin, Manager, Cashier
+- Permission management per module
+- Activity logs per user
+- User performance tracking
+
+### 10. **Activity Logs**
+- Comprehensive audit trail
+- Track semua aktivitas user
+- Filter by category, user, date range
+- Export logs untuk compliance
+
+### 11. **Database Manager**
+- View semua data dalam satu tempat
+- Bulk delete operations
+- Select all & individual selection
+- Data export/import
+- Snapshot management
+
+### 12. **Settings**
+- Store information (nama, alamat, kontak)
+- Tax configuration
+- Receipt customization (header, footer, logo)
+- Printer settings (thermal/regular)
+- Auto-sync configuration
+- Security settings (void PIN)
+- Theme customization
+
+### 13. **Branch Management**
+- Multi-branch support
+- Branch setup & configuration
+- QR code untuk branch identification
+- Branch-specific inventory
+- Cross-branch reporting
+
+### 14. **Cloud Sync (Redis)**
+- Real-time sync antar devices
+- Offline-first architecture
+- Automatic conflict resolution
+- Batch sync untuk efisiensi
+- Manual sync trigger
+
+### 15. **License Management**
+- Trial license (6 hari)
+- License activation
+- License expiry countdown
+- Grace period handling
+- Multi-device licensing
+
+### 16. **Seed Data**
+- Sample data untuk testing
+- Coffee shop template
+- Quick start untuk demo
+- Clear all data function
+
+## 🛠️ Teknologi
+
+- **Frontend**: React + TypeScript + Vite
+- **State Management**: Zustand
+- **UI**: Framer Motion, Lucide Icons
+- **Storage**: 
+  - Local: localStorage
+  - Desktop: electron-store
+  - Cloud: Redis (Upstash)
+- **Mobile**: Capacitor
+- **Desktop**: Electron
+- **Print**: 
+  - Web Bluetooth API (mobile)
+  - HTML2Canvas + jsPDF
+  - Native print dialog
+
+## 📱 Platform Support
+
+### Desktop (Electron)
+- Windows
+- macOS
+- Linux
+
+### Mobile
+- Android (via Capacitor)
+- iOS (via Capacitor)
+
+### Web
+- Modern browsers (Chrome, Firefox, Safari, Edge)
+
+## 🔐 User Roles & Permissions
+
+### Owner
+- Full access ke semua fitur
+- Multi-branch analytics
+- License management
+- User management
+- Remote monitoring
+
+### Admin
+- Semua fitur kecuali license management
+- User management
+- Settings configuration
+- Reports & analytics
+
+### Manager
+- POS operations
+- Inventory management
+- Reports viewing
+- Customer management
+
+### Cashier
+- POS operations
+- Basic inventory viewing
+- Customer management
+- Limited reports
+
+## 📊 Storage Options
+
+### 1. Local Storage
+- Untuk single device
+- Data tersimpan di browser/app
+- Tidak perlu internet
+- Cocok untuk usaha kecil
+
+### 2. Electron Storage
+- Untuk desktop app
+- Data tersimpan di file system
+- Offline-first
+- Backup otomatis
+
+### 3. Redis Cloud
+- Multi-device sync
+- Real-time updates
+- Cloud backup
+- Cocok untuk multi-branch
+
+## 🚦 Getting Started
 
 ### Prerequisites
-
-- Node.js 18+ 
-- npm atau yarn
+```bash
+Node.js >= 18
+npm atau yarn
+```
 
 ### Installation
-
-1. Clone repository atau extract project
-2. Install dependencies:
-
 ```bash
+# Clone repository
+git clone <repository-url>
+
+# Install dependencies
 npm install
-```
 
-3. Run development mode:
-
-```bash
+# Development mode
 npm run dev
-```
 
-4. Build untuk production:
-
-```bash
+# Build for production
 npm run build
+
+# Build for specific platform
+npm run build:win      # Windows
+npm run build:mac      # macOS
+npm run build:linux    # Linux
+npm run build:android  # Android
 ```
 
-5. Build executable:
+## 📖 User Guide
 
-```bash
-npm run build:win
-```
+Aplikasi menyediakan User Guide lengkap yang bisa diakses dari menu Settings > User Guide. Guide mencakup:
+- Cara menggunakan setiap module
+- Tips & tricks
+- Troubleshooting
+- Best practices
 
-## 📖 Usage
+## 🔄 Data Sync
 
-### First Time Setup
+### Auto Sync
+- Sync otomatis setiap 6 jam (configurable)
+- Sync saat login/logout
+- Sync saat ada perubahan penting
 
-1. **Pilih Storage Type**
-   - **Local Storage**: Data disimpan lokal di komputer (tidak perlu koneksi internet)
-   - **Server Online (Upstash Redis)**: Data disimpan di cloud, bisa diakses dari mana saja
-     - Butuh Redis URL dan Token dari [Upstash](https://upstash.com)
+### Manual Sync
+- Trigger dari Settings
+- Sync on-demand
+- Force sync untuk troubleshooting
 
-2. **Login**
-   - Login menggunakan **email** (bukan username)
-   - Email harus unique untuk setiap user
-   - Default admin user dibuat otomatis saat pertama kali setup
+## 🖨️ Printing
 
-3. **License**
-   - Trial 7 hari otomatis aktif saat pertama kali registrasi
-   - Setelah trial habis, perlu aktivasi license
-   - License types: Trial, Weekly, Monthly, Yearly, Lifetime
+### Thermal Printer (Mobile)
+- Bluetooth thermal printer support
+- ESC/POS command
+- Auto-detect printer
 
-### Features Overview
+### Regular Printer (Desktop)
+- System print dialog
+- PDF generation
+- Custom receipt template
 
-- **Dashboard**: Overview penjualan, statistik, dan produk stok menipis
-- **POS**: Sistem kasir untuk transaksi penjualan
-- **Produk**: Kelola produk, kategori, dan stok
-- **Pesanan**: Riwayat transaksi dan pesanan
-- **Users**: Manajemen user (Admin only)
-- **Settings**: Konfigurasi aplikasi, storage, license, dan pengaturan keuangan
+### Save as Image
+- HTML2Canvas untuk screenshot
+- Share via native share API
+- Save to gallery
 
-## 🛠️ Tech Stack
+## 🔒 Security
 
-- **Frontend**: React 18 + TypeScript
-- **Desktop**: Electron 28
-- **Build Tool**: Vite
-- **State Management**: Zustand
-- **UI**: Custom CSS dengan Framer Motion
-- **Icons**: Lucide React
-- **Storage**: 
-  - Local: electron-store
-  - Cloud: @upstash/redis
-
-## 🔧 Configuration
-
-### Storage Settings
-
-Bisa diubah di halaman Settings:
-
-- **Local Storage**: Tidak perlu konfigurasi tambahan
-- **Upstash Redis**: 
-  1. Daftar di [Upstash](https://upstash.com)
-  2. Buat Redis database
-  3. Copy URL dan Token
-  4. Masukkan di Settings
-
-### License Settings
-
-- Trial 7 hari otomatis aktif saat registrasi pertama kali
-- Aktivasi license bisa dilakukan di halaman Settings
-- Untuk informasi license, hubungi admin
-
-## 📱 Responsive Design
-
-Aplikasi fully responsive dan optimized untuk:
-- **Desktop**: Full sidebar dan layout
-- **Tablet**: Adaptive layout dengan mobile menu
-- **Mobile**: Mobile-first design dengan hamburger menu
-
-## 🐛 Troubleshooting
-
-### Build Errors
-
-Jika ada error saat build, pastikan:
-- Node.js version 18+
-- Semua dependencies terinstall
-- TypeScript version compatible
-
-### Storage Issues
-
-- **Local Storage**: Pastikan aplikasi punya permission write di folder user data
-- **Redis**: Pastikan URL dan Token valid, dan koneksi internet tersedia
-
-### License Issues
-
-- Trial otomatis aktif saat registrasi pertama kali
-- Jika license tidak terdeteksi, pastikan koneksi internet untuk sync ke server
+- Password hashing
+- Session management
+- Void PIN untuk sensitive operations
+- Activity logging
+- Role-based access control
+- Data encryption (Redis)
 
 ## 📝 License
 
-Sistem POS ini menggunakan license system dengan trial 7 hari. Untuk informasi lebih lanjut, hubungi admin.
+Trial: 6 hari gratis
+Full License: Contact untuk pricing
 
-## 👨‍💻 Development
+## 🤝 Support
 
-### Scripts
+Untuk bantuan dan support:
+- Email: support@catatanharianku.com
+- Documentation: Lihat User Guide di aplikasi
+- Issues: Report via GitHub Issues
 
-- `npm run dev` - Run development server
-- `npm run build` - Build for production
-- `npm run build:win` - Build Windows executable
-- `npm run preview` - Preview production build
+## 🎯 Roadmap
 
-### Project Structure
+- [ ] iOS app
+- [ ] Multi-currency support
+- [ ] Advanced analytics dengan AI
+- [ ] Customer loyalty program
+- [ ] Online ordering integration
+- [ ] Payment gateway integration
+- [ ] WhatsApp notification
+- [ ] Email receipts
 
-- `src/components/` - React components
-- `src/pages/` - Page components
-- `src/storage/` - Storage abstraction (Local, Redis, Electron)
-- `src/store/` - Zustand state management
-- `src/lib/` - Utility functions (license, device, etc)
-- `src/types/` - TypeScript type definitions
+## 📄 Changelog
+
+### Version 1.0.0
+- Initial release
+- Core POS functionality
+- Multi-platform support
+- Cloud sync
+- License system
+- Comprehensive reporting
 
 ---
 
-**Noxtiz Culinary Lab POS**
-
+**Catatan Harianku** - Solusi POS Modern untuk Bisnis Anda

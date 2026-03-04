@@ -1,4 +1,4 @@
-# Quotation Noxtiz POS  
+# Quotation Catatan Harianku  
 ## Untuk: Mas Jeje / Warung Athena, Bali
 
 ---  
@@ -73,7 +73,7 @@
 
 ## 3. Value vs POS Lain (Lebih Detail)
 
-| Fitur / Value | Noxtiz POS | Majoo | Moka | Pawoon | Olsera | Qasir |
+| Fitur / Value | Catatan Harianku | Majoo | Moka | Pawoon | Olsera | Qasir |
 |---------------|-----------|-------|------|--------|--------|-------|
 | Offline 100% (tanpa backend vendor) | ✅ | ❌ | ❌ | ❌ | ❌ | ⚠️ |
 | Switch ke cloud kapan aja | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ |

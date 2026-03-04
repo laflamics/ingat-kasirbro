@@ -50,6 +50,8 @@ export default function StorageTest() {
       email: 'test@test.com',
       role: 'cashier',
       isActive: true,
+      ownerRedisUrl: null,
+      ownerRedisToken: null,
     });
     if (!newUser.id) throw new Error('User ID not generated');
 
@@ -72,6 +74,7 @@ export default function StorageTest() {
     const newCat = await storage.createCategory({
       name: 'Test Category',
       color: '#FF0000',
+      branchId: '',
     });
     if (!newCat.id) throw new Error('Category ID not generated');
 
@@ -91,7 +94,7 @@ export default function StorageTest() {
 
   const testProducts = async () => {
     // Create category first
-    const cat = await storage.createCategory({ name: 'Test Cat', color: '#000' });
+    const cat = await storage.createCategory({ name: 'Test Cat', color: '#000', branchId: '' });
 
     // Create
     const newProduct = await storage.createProduct({
@@ -101,6 +104,7 @@ export default function StorageTest() {
       category: cat.id,
       stock: 50,
       barcode: 'TEST001',
+      branchId: '',
     });
     if (!newProduct.id) throw new Error('Product ID not generated');
 
@@ -128,13 +132,16 @@ export default function StorageTest() {
       email: 'order@test.com',
       role: 'cashier',
       isActive: true,
+      ownerRedisUrl: null,
+      ownerRedisToken: null,
     });
-    const cat = await storage.createCategory({ name: 'Order Cat', color: '#000' });
+    const cat = await storage.createCategory({ name: 'Order Cat', color: '#000', branchId: '' });
     const product = await storage.createProduct({
       name: 'Order Product',
       price: 20000,
       category: cat.id,
       stock: 100,
+      branchId: '',
     });
 
     // Create order
@@ -145,6 +152,8 @@ export default function StorageTest() {
         quantity: 2,
         price: product.price,
         subtotal: product.price * 2,
+        name: product.name,
+        notes: undefined,
       }],
       subtotal: product.price * 2,
       tax: 0,
@@ -154,6 +163,7 @@ export default function StorageTest() {
       userName: user.username,
       status: 'completed',
       paymentMethod: 'cash',
+      branchId: '',
     });
     if (!newOrder.id) throw new Error('Order ID not generated');
 
@@ -177,12 +187,13 @@ export default function StorageTest() {
   };
 
   const testStockMovements = async () => {
-    const cat = await storage.createCategory({ name: 'Stock Cat', color: '#000' });
+    const cat = await storage.createCategory({ name: 'Stock Cat', color: '#000', branchId: '' });
     const product = await storage.createProduct({
       name: 'Stock Product',
       price: 10000,
       category: cat.id,
       stock: 50,
+      branchId: '',
     });
 
     // Create stock movement
@@ -195,6 +206,7 @@ export default function StorageTest() {
       newStock: 60,
       userId: 'test',
       userName: 'Test User',
+      branchId: '',
     });
     if (!movement.id) throw new Error('Stock movement ID not generated');
 
@@ -219,6 +231,7 @@ export default function StorageTest() {
       name: 'Test Table',
       capacity: 4,
       status: 'available',
+      branchId: '',
     });
     if (!newTable.id) throw new Error('Table ID not generated');
 
@@ -248,6 +261,7 @@ export default function StorageTest() {
       description: 'Test product created',
       userId: 'test-user',
       userName: 'Test User',
+      branchId: '',
       details: {
         productId: 'test-id',
         productName: 'Test Product',
@@ -283,12 +297,13 @@ export default function StorageTest() {
   };
 
   const testInventoryReport = async () => {
-    const cat = await storage.createCategory({ name: 'Report Cat', color: '#000' });
+    const cat = await storage.createCategory({ name: 'Report Cat', color: '#000', branchId: '' });
     const product = await storage.createProduct({
       name: 'Report Product',
       price: 10000,
       category: cat.id,
       stock: 100,
+      branchId: '',
     });
 
     // Create some movements
@@ -301,6 +316,7 @@ export default function StorageTest() {
       newStock: 120,
       userId: 'test',
       userName: 'Test',
+      branchId: '',
     });
 
     const period = new Date().toISOString().substring(0, 7); // YYYY-MM
@@ -330,13 +346,16 @@ export default function StorageTest() {
       email: 'delete@test.com',
       role: 'cashier',
       isActive: true,
+      ownerRedisUrl: null,
+      ownerRedisToken: null,
     });
-    const cat = await storage.createCategory({ name: 'Delete Cat', color: '#000' });
+    const cat = await storage.createCategory({ name: 'Delete Cat', color: '#000', branchId: '' });
     const product = await storage.createProduct({
       name: 'Delete Product',
       price: 10000,
       category: cat.id,
       stock: 50,
+      branchId: '',
     });
     
     // Create order with current date
@@ -347,6 +366,8 @@ export default function StorageTest() {
         quantity: 1,
         price: product.price,
         subtotal: product.price,
+        name: product.name,
+        notes: undefined,
       }],
       subtotal: product.price,
       tax: 0,
@@ -356,6 +377,7 @@ export default function StorageTest() {
       userName: user.username,
       status: 'completed',
       paymentMethod: 'cash',
+      branchId: '',
     });
     
     await storage.createStockMovement({
@@ -367,6 +389,7 @@ export default function StorageTest() {
       newStock: 60,
       userId: user.id,
       userName: user.username,
+      branchId: '',
     });
     
     await storage.createActivityLog({
@@ -375,6 +398,7 @@ export default function StorageTest() {
       description: `Product ${product.name} created`,
       userId: user.id,
       userName: user.username,
+      branchId: '',
       details: {
         productId: product.id,
         productName: product.name,

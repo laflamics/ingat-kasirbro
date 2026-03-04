@@ -1,9 +1,11 @@
 import { useState, useEffect } from 'react';
 import { useStore } from '@/store/useStore';
 import { motion, AnimatePresence } from 'framer-motion';
-import { Plus, Edit, Trash2, Search, X, Shield, User, UserCheck } from 'lucide-react';
+import { Plus, Edit, Trash2, Search, X, Shield, User, UserCheck, QrCode, Download, Copy } from 'lucide-react';
 import LicenseCountdownBadge from '@/components/LicenseCountdownBadge';
 import { useNotification } from '@/components/NotificationProvider';
+import { generateStaffQRCode, downloadStaffQRCode } from '@/lib/qrCodeUtils';
+import { syncStaffUserToDevRedis, updateStaffUserInDevRedis, deleteStaffUserFromDevRedis } from '@/lib/staffUserSync';
 
 // Available menu permissions
 const MENU_PERMISSIONS = [
@@ -13,27 +15,46 @@ const MENU_PERMISSIONS = [
   { path: '/inventory', label: 'Inventory' },
   { path: '/tables', label: 'Meja' },
   { path: '/orders', label: 'Pesanan' },
+  { path: '/customers', label: 'Pelanggan' },
   { path: '/activity-logs', label: 'Activity Logs' },
   { path: '/users', label: 'Users' },
   { path: '/seed', label: 'Seed Data' },
+  { path: '/database', label: 'Database' },
   { path: '/settings', label: 'Settings' },
 ];
 
 // Default permissions for cashier
-const DEFAULT_CASHIER_PERMISSIONS = ['/pos', '/products', '/inventory', '/tables', '/orders'];
+const DEFAULT_CASHIER_PERMISSIONS = ['/pos', '/products', '/inventory', '/tables', '/orders', '/customers'];
 
 export default function Users() {
-  const { users, loadUsers, createUser, updateUser, deleteUser, currentUser, storage } = useStore();
+  const { users, loadUsers, createUser, updateUser, deleteUser, currentUser, storage, getUserBranches, currentBranch } = useStore();
   const { notify } = useNotification();
   const [searchQuery, setSearchQuery] = useState('');
   const [showModal, setShowModal] = useState(false);
   const [editingUser, setEditingUser] = useState<any>(null);
   const [selectedPermissions, setSelectedPermissions] = useState<string[]>([]);
   const [currentRole, setCurrentRole] = useState<string>('');
+  const [userBranches, setUserBranches] = useState<any[]>([]);
+  const [showQRModal, setShowQRModal] = useState(false);
+  const [qrUser, setQrUser] = useState<any>(null);
+  const [qrCodeUrl, setQrCodeUrl] = useState<string>('');
+  const [qrLoading, setQrLoading] = useState(false);
+  const [qrError, setQrError] = useState('');
 
   useEffect(() => {
     loadUsers();
   }, [loadUsers]);
+
+  // Load branches assigned to current user
+  useEffect(() => {
+    const loadUserBranches = async () => {
+      if (currentUser?.role === 'owner' || currentUser?.role === 'admin' || currentUser?.role === 'manager') {
+        const branches = await getUserBranches(currentUser.id);
+        setUserBranches(branches);
+      }
+    };
+    loadUserBranches();
+  }, [currentUser, getUserBranches]);
 
   // Initialize permissions when editing user or creating new user
   useEffect(() => {
@@ -53,10 +74,20 @@ export default function Users() {
     }
   }, [editingUser]);
 
-  const filteredUsers = users.filter((u) =>
-    u.username.toLowerCase().includes(searchQuery.toLowerCase()) ||
-    u.email.toLowerCase().includes(searchQuery.toLowerCase())
-  );
+  const filteredUsers = users.filter((u) => {
+    // Check if user belongs to current user's branches
+    const hasAccessToUser = 
+      currentUser?.role === 'admin' || // Admin sees all users
+      (userBranches && userBranches.length > 0 && 
+        (u.branchId === undefined || userBranches.some(b => b.id === u.branchId))); // Owner/Manager sees their branch users
+    
+    // Also filter by search query
+    const matchesSearch = 
+      u.username.toLowerCase().includes(searchQuery.toLowerCase()) ||
+      u.email.toLowerCase().includes(searchQuery.toLowerCase());
+    
+    return hasAccessToUser && matchesSearch;
+  });
 
   const handleSubmit = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
@@ -74,6 +105,7 @@ export default function Users() {
     }
     
     const password = formData.get('password') as string;
+    const branchId = formData.get('branchId') as string | null;
     const data: any = {
       username: formData.get('username') as string,
       email: formData.get('email') as string,
@@ -81,6 +113,13 @@ export default function Users() {
       permissions: permissions,
       isActive: formData.get('isActive') === 'true',
     };
+    
+    // Assign branchId only for non-admin users (admins access all branches)
+    if (!editingUser && branchId && role !== 'admin') {
+      data.branchId = branchId;
+    } else if (editingUser && branchId && role !== 'admin') {
+      data.branchId = branchId;
+    }
     
     // Only include password if provided (for new users or when updating)
     if (password && password.trim() !== '') {
@@ -95,6 +134,29 @@ export default function Users() {
         const oldUser = users.find(u => u.id === editingUser.id);
         await updateUser(editingUser.id, data);
         
+        // Sync staff user update to dev Redis if not owner
+        if (data.role !== 'owner' && currentUser?.role === 'owner') {
+          try {
+            const updatedUser = users.find(u => u.id === editingUser.id);
+            if (updatedUser) {
+              const settings = useStore.getState().settings;
+              if (settings.redisUrl && settings.redisToken) {
+                await updateStaffUserInDevRedis(
+                  { ...updatedUser, ...data },
+                  currentUser.id,
+                  currentUser.email,
+                  settings.redisUrl,
+                  settings.redisToken
+                );
+                console.log('[USERS] ✅ Staff user updated in dev Redis');
+              }
+            }
+          } catch (error) {
+            console.error('[USERS] Failed to update staff user in dev Redis:', error);
+            // Don't show error notification for update - it's not critical
+          }
+        }
+        
         // Log user update
         if (storage && currentUser) {
           await storage.createActivityLog({
@@ -103,6 +165,7 @@ export default function Users() {
             description: `Update user: ${data.username}`,
             userId: currentUser.id,
             userName: currentUser.username,
+            branchId: currentBranch || '',
             details: {
               targetUserId: editingUser.id,
               targetUserName: data.username,
@@ -114,6 +177,32 @@ export default function Users() {
       } else {
         const newUser = await createUser(data);
         
+        // Sync staff user to dev Redis if not owner
+        if (newUser.role !== 'owner' && currentUser?.role === 'owner') {
+          try {
+            const settings = useStore.getState().settings;
+            if (settings.redisUrl && settings.redisToken) {
+              await syncStaffUserToDevRedis(
+                newUser,
+                currentUser.id,
+                currentUser.email,
+                settings.redisUrl,
+                settings.redisToken
+              );
+              console.log('[USERS] ✅ Staff user synced to dev Redis');
+            } else {
+              console.warn('[USERS] Owner Redis credentials not found in settings');
+            }
+          } catch (error) {
+            console.error('[USERS] Failed to sync staff user to dev Redis:', error);
+            notify({
+              type: 'warning',
+              title: 'Sinkronisasi Terbatas',
+              message: 'User berhasil dibuat tapi sinkronisasi ke server dev gagal. User masih bisa login dari sini.',
+            });
+          }
+        }
+        
         // Log user create
         if (storage && currentUser) {
           await storage.createActivityLog({
@@ -122,6 +211,7 @@ export default function Users() {
             description: `Tambah user baru: ${data.username}`,
             userId: currentUser.id,
             userName: currentUser.username,
+            branchId: currentBranch || '',
             details: {
               targetUserId: newUser.id,
               targetUserName: data.username,
@@ -158,6 +248,17 @@ export default function Users() {
         const user = users.find(u => u.id === id);
         await deleteUser(id);
         
+        // Delete staff user from dev Redis if not owner
+        if (user && user.role !== 'owner' && currentUser?.role === 'owner') {
+          try {
+            await deleteStaffUserFromDevRedis(user.email);
+            console.log('[USERS] ✅ Staff user deleted from dev Redis');
+          } catch (error) {
+            console.error('[USERS] Failed to delete staff user from dev Redis:', error);
+            // Don't show error notification for delete - it's not critical
+          }
+        }
+        
         // Log user delete
         if (storage && currentUser && user) {
           await storage.createActivityLog({
@@ -166,6 +267,7 @@ export default function Users() {
             description: `Hapus user: ${user.username}`,
             userId: currentUser.id,
             userName: currentUser.username,
+            branchId: currentBranch || '',
             details: {
               targetUserId: id,
               targetUserName: user.username,
@@ -182,6 +284,107 @@ export default function Users() {
         });
       }
     }
+  };
+
+  const handleGenerateQR = async (user: any) => {
+    try {
+      console.log('[USERS_QR] Generating QR for user:', user.username);
+      setQrUser(user);
+      setQrLoading(true);
+      setQrError('');
+      setQrCodeUrl('');
+      setShowQRModal(true);
+
+      // Get app settings from storage
+      if (!storage) {
+        throw new Error('Storage tidak tersedia.');
+      }
+
+      const settings = await storage.getSettings();
+      if (!settings.redisUrl || !settings.redisToken) {
+        throw new Error('Redis URL atau token tidak ditemukan. Pastikan sudah setup server.');
+      }
+
+      console.log('[USERS_QR] Generating QR with Redis URL:', settings.redisUrl);
+
+      // Generate QR code
+      const branchId = user.branchId || currentBranch || '';
+      if (!branchId) {
+        throw new Error('Cabang user tidak ditemukan.');
+      }
+      const qrUrl = await generateStaffQRCode(user, settings.redisUrl, settings.redisToken, branchId);
+      setQrCodeUrl(qrUrl);
+
+      console.log('[USERS_QR] ✅ QR generated successfully');
+    } catch (error) {
+      console.error('[USERS_QR] ❌ Failed to generate QR:', error);
+      const errorMessage = error instanceof Error ? error.message : 'Gagal membuat QR code.';
+      setQrError(errorMessage);
+    } finally {
+      setQrLoading(false);
+    }
+  };
+
+  const handleDownloadQR = async () => {
+    try {
+      if (!qrUser) return;
+      
+      if (!storage) {
+        throw new Error('Storage tidak tersedia.');
+      }
+
+      const settings = await storage.getSettings();
+      if (!settings.redisUrl || !settings.redisToken) throw new Error('Redis tidak dikonfigurasi.');
+
+      const branchId = qrUser.branchId || currentBranch || '';
+      if (!branchId) {
+        throw new Error('Cabang user tidak ditemukan.');
+      }
+      await downloadStaffQRCode(qrUser, settings.redisUrl, settings.redisToken, branchId);
+      notify({
+        type: 'success',
+        title: 'QR code berhasil diunduh',
+        message: `QR code untuk ${qrUser.username} telah diunduh.`,
+      });
+    } catch (error) {
+      console.error('[USERS_QR] ❌ Download failed:', error);
+      notify({
+        type: 'error',
+        title: 'Unduh QR code gagal',
+        message: 'Gagal mengunduh QR code. Coba lagi.',
+      });
+    }
+  };
+
+  const handleCopyQRData = () => {
+    if (!qrCodeUrl) return;
+    
+    // Extract the QR data from the image (for display purposes)
+    const appSettings = localStorage.getItem('catatan-harianku-settings');
+    if (!appSettings) return;
+
+    const settings = JSON.parse(appSettings);
+    const branchId = qrUser.branchId || currentBranch || '';
+    if (!branchId) return;
+    const qrData = {
+      redisUrl: settings.redisUrl,
+      redisToken: settings.redisToken,
+      userId: qrUser.id,
+      username: qrUser.username,
+      branchId: branchId,
+      role: qrUser.role,
+    };
+
+    const jsonString = JSON.stringify(qrData);
+    const base64Data = Buffer.from(jsonString).toString('base64');
+    const qrContent = `qr:staff:${base64Data}`;
+
+    navigator.clipboard.writeText(qrContent);
+    notify({
+      type: 'success',
+      title: 'Data QR code disalin',
+      message: 'Data QR code telah disalin ke clipboard.',
+    });
   };
 
   const getRoleIcon = (role: string) => {
@@ -324,6 +527,14 @@ export default function Users() {
                 Edit
               </button>
               <button
+                className="btn btn-secondary"
+                onClick={() => handleGenerateQR(user)}
+                title="Generate QR code untuk login staff"
+                style={{ padding: '10px', fontSize: '13px' }}
+              >
+                <QrCode size={16} />
+              </button>
+              <button
                 className="btn btn-danger"
                 onClick={() => handleDelete(user.id)}
                 disabled={user.id === currentUser?.id}
@@ -463,6 +674,28 @@ export default function Users() {
                   </div>
                   <div>
                     <label style={{ display: 'block', marginBottom: '8px', fontSize: '14px', fontWeight: 500 }}>
+                      Branch (Cabang) {currentRole === 'admin' ? '(Admin tidak perlu assign)' : '*'}
+                    </label>
+                    <select
+                      name="branchId"
+                      className="input"
+                      defaultValue={editingUser?.branchId || (userBranches.length === 1 ? userBranches[0].id : '')}
+                      required={currentRole !== 'admin' && userBranches.length > 0}
+                      disabled={currentRole === 'admin'}
+                    >
+                      <option value="">-- Pilih Cabang --</option>
+                      {userBranches.map((branch) => (
+                        <option key={branch.id} value={branch.id}>
+                          {branch.name}
+                        </option>
+                      ))}
+                    </select>
+                    <p style={{ fontSize: '12px', color: '#606070', marginTop: '4px' }}>
+                      Pilih cabang yang akan diberikan akses ke user ini
+                    </p>
+                  </div>
+                  <div>
+                    <label style={{ display: 'block', marginBottom: '8px', fontSize: '14px', fontWeight: 500 }}>
                       Permissions (Menu yang bisa diakses)
                     </label>
                     <p style={{ fontSize: '12px', color: '#606070', marginBottom: '8px' }}>
@@ -556,6 +789,128 @@ export default function Users() {
                   </button>
                 </div>
               </form>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* QR Code Modal */}
+      <AnimatePresence>
+        {showQRModal && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            style={{
+              position: 'fixed',
+              top: 0,
+              left: 0,
+              right: 0,
+              bottom: 0,
+              background: 'rgba(0, 0, 0, 0.8)',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              zIndex: 1000,
+              padding: '20px',
+            }}
+            onClick={() => {
+              setShowQRModal(false);
+              setQrUser(null);
+              setQrCodeUrl('');
+            }}
+          >
+            <motion.div
+              initial={{ scale: 0.9, opacity: 0 }}
+              animate={{ scale: 1, opacity: 1 }}
+              exit={{ scale: 0.9, opacity: 0 }}
+              className="card"
+              style={{
+                maxWidth: '400px',
+                width: '100%',
+              }}
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '20px' }}>
+                <h2 style={{ fontSize: '20px', fontWeight: 700 }}>
+                  QR Code - {qrUser?.username}
+                </h2>
+                <button
+                  className="btn btn-secondary"
+                  onClick={() => {
+                    setShowQRModal(false);
+                    setQrUser(null);
+                    setQrCodeUrl('');
+                  }}
+                  style={{ padding: '8px', minWidth: 'auto' }}
+                >
+                  <X size={20} />
+                </button>
+              </div>
+
+              {qrLoading && (
+                <div style={{ textAlign: 'center', padding: '40px' }}>
+                  <p style={{ color: '#a0a0b0' }}>Membuat QR code...</p>
+                </div>
+              )}
+
+              {qrError && (
+                <motion.div
+                  initial={{ opacity: 0 }}
+                  animate={{ opacity: 1 }}
+                  style={{
+                    padding: '12px',
+                    background: 'rgba(255, 107, 107, 0.1)',
+                    border: '1px solid #ff6b6b',
+                    borderRadius: '8px',
+                    color: '#ff6b6b',
+                    fontSize: '14px',
+                    marginBottom: '16px',
+                  }}
+                >
+                  {qrError}
+                </motion.div>
+              )}
+
+              {qrCodeUrl && !qrLoading && (
+                <>
+                  <div style={{ textAlign: 'center', marginBottom: '20px' }}>
+                    <img
+                      src={qrCodeUrl}
+                      alt="Staff QR Code"
+                      style={{
+                        maxWidth: '100%',
+                        height: 'auto',
+                        borderRadius: '8px',
+                        border: '2px solid var(--border-color)',
+                      }}
+                    />
+                  </div>
+
+                  <p style={{ color: '#606070', fontSize: '12px', marginBottom: '16px', textAlign: 'center' }}>
+                    Bagikan QR code ini kepada staff untuk login otomatis
+                  </p>
+
+                  <div style={{ display: 'flex', gap: '8px' }}>
+                    <button
+                      className="btn btn-secondary"
+                      onClick={handleDownloadQR}
+                      style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '6px' }}
+                    >
+                      <Download size={16} />
+                      Unduh
+                    </button>
+                    <button
+                      className="btn btn-secondary"
+                      onClick={handleCopyQRData}
+                      style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '6px' }}
+                    >
+                      <Copy size={16} />
+                      Salin Data
+                    </button>
+                  </div>
+                </>
+              )}
             </motion.div>
           </motion.div>
         )}

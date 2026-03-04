@@ -64,7 +64,7 @@ export default function ClosingReport() {
     const summaries: { [key: string]: PaymentSummary } = {};
 
     filteredOrders.forEach((order) => {
-      const method = order.paymentMethod;
+      const method = order.paymentMethod || 'cash'; // Default to 'cash' if not specified
       if (!summaries[method]) {
         summaries[method] = {
           method,
@@ -190,18 +190,19 @@ export default function ClosingReport() {
     return lines.join('\n');
   };
 
-  const handleDownload = () => {
+  const handleDownload = async () => {
     const content = generateReportContent();
-    const blob = new Blob([content], { type: 'text/plain' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
     const filename = `closing-report-${viewMode === 'daily' ? selectedDate : selectedMonth}-${Date.now()}.txt`;
-    a.download = filename;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    URL.revokeObjectURL(url);
+    
+    const { downloadText, getDownloadMessage } = await import('@/lib/fileDownload');
+    const result = await downloadText(content, filename);
+    const message = getDownloadMessage(result, filename);
+    
+    notify({
+      type: message.type,
+      title: message.title,
+      message: message.message,
+    });
   };
 
   const handlePrint = () => {
@@ -252,12 +253,14 @@ export default function ClosingReport() {
         };
       });
 
+      const { currentBranch } = useStore.getState();
       await storage.createActivityLog({
         category: 'payment',
         action: 'closing',
         description: `Closing ${viewMode === 'daily' ? 'Harian' : 'Bulanan'} - ${viewMode === 'daily' ? selectedDate : selectedMonth}`,
         userId: currentUser.id,
         userName: currentUser.username,
+        branchId: currentBranch || '',
         details: {
           period: viewMode === 'daily' ? selectedDate : selectedMonth,
           viewMode: viewMode,

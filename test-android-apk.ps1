@@ -1,8 +1,8 @@
-# Script Test APK Android - Noxtiz POS
+# Script Test APK Android - Catatan Harianku
 # Test apakah APK bisa di-install atau engga
 
 Write-Host "========================================" -ForegroundColor Cyan
-Write-Host "  TEST APK ANDROID - NOXTIZ POS" -ForegroundColor Cyan
+Write-Host "  TEST APK ANDROID - CATATAN HARIANKU" -ForegroundColor Cyan
 Write-Host "========================================" -ForegroundColor Cyan
 Write-Host ""
 

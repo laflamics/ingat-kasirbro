@@ -26,13 +26,13 @@ const foregroundSizes = {
 };
 
 async function generateAndroidIcons() {
-  const sourceIcon = path.join(rootDir, 'public', 'noxtiz.png');
+  const sourceIcon = path.join(rootDir, 'public', 'catatanharianku.png');
   const androidResDir = path.join(rootDir, 'android', 'app', 'src', 'main', 'res');
 
   // Cek apakah source icon ada
   if (!fs.existsSync(sourceIcon)) {
     console.error('❌ Source icon tidak ditemukan:', sourceIcon);
-    console.error('   Pastikan file public/noxtiz.png ada!');
+    console.error('   Pastikan file public/catatanharianku.png ada!');
     process.exit(1);
   }
 

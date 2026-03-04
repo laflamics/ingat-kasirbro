@@ -1,13 +1,14 @@
 import { useState, useEffect } from 'react';
 import { useStore } from '@/store/useStore';
 import { motion, AnimatePresence } from 'framer-motion';
-import { Plus, Edit, Trash2, Search, X, Upload, Download, FileSpreadsheet } from 'lucide-react';
+import { Plus, Edit, Trash2, Search, X, Upload, Download, FileSpreadsheet, Camera } from 'lucide-react';
 import * as XLSX from 'xlsx';
 import { useNotification } from '@/components/NotificationProvider';
 import LicenseCountdownBadge from '@/components/LicenseCountdownBadge';
+import CategoryManager from '@/components/CategoryManager';
 
 export default function Products() {
-  const { products, categories, loadProducts, loadCategories, createProduct, updateProduct, deleteProduct, updateCategory, currentUser, storage } = useStore();
+  const { products, categories, loadProducts, loadCategories, createProduct, updateProduct, deleteProduct, updateCategory, currentUser, storage, currentBranch, subscribeToDelta } = useStore();
   const { notify } = useNotification();
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedCategory, setSelectedCategory] = useState<string>('all');
@@ -19,12 +20,22 @@ export default function Products() {
   const [isImporting, setIsImporting] = useState(false);
   const [editingCategoryCosting, setEditingCategoryCosting] = useState<string | null>(null);
   const [costingPercentage, setCostingPercentage] = useState<string>('');
-  const [activeTab, setActiveTab] = useState<'products' | 'costing'>('products');
+  const [activeTab, setActiveTab] = useState<'products' | 'categories' | 'costing'>('products');
+  const [productImage, setProductImage] = useState<string>('');
+  const [imagePreview, setImagePreview] = useState<string>('');
 
   useEffect(() => {
     loadProducts();
     loadCategories();
-  }, [loadProducts, loadCategories]);
+
+    // Subscribe to product changes from other devices
+    const unsubscribe = subscribeToDelta('product', () => {
+      console.log('[Products] Sync event received - reloading products');
+      loadProducts();
+    });
+
+    return unsubscribe;
+  }, [loadProducts, loadCategories, subscribeToDelta]);
 
   const filteredProducts = products.filter((p) => {
     const matchesCategory = selectedCategory === 'all' || p.category === selectedCategory;
@@ -32,16 +43,131 @@ export default function Products() {
     return matchesCategory && matchesSearch;
   });
 
+  const handleImageUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (file) {
+      if (file.size > 5 * 1024 * 1024) {
+        notify({
+          type: 'error',
+          title: 'File terlalu besar',
+          message: 'Maksimal ukuran file adalah 5MB',
+        });
+        return;
+      }
+
+      if (!file.type.startsWith('image/')) {
+        notify({
+          type: 'error',
+          title: 'File tidak valid',
+          message: 'Harap upload file gambar (JPG, PNG, GIF)',
+        });
+        return;
+      }
+
+      const reader = new FileReader();
+      reader.onload = (event) => {
+        const result = event.target?.result as string;
+        setImagePreview(result);
+        setProductImage(result);
+      };
+      reader.readAsDataURL(file);
+    }
+  };
+
+  const handleQuickImageUpload = (product: any) => {
+    // Create file input
+    const fileInput = document.createElement('input');
+    fileInput.type = 'file';
+    fileInput.accept = 'image/*';
+    
+    fileInput.onchange = async (e) => {
+      const file = (e.target as HTMLInputElement).files?.[0];
+      if (file) {
+        if (file.size > 5 * 1024 * 1024) {
+          notify({
+            type: 'error',
+            title: 'File terlalu besar',
+            message: 'Maksimal ukuran file adalah 5MB',
+          });
+          return;
+        }
+
+        if (!file.type.startsWith('image/')) {
+          notify({
+            type: 'error',
+            title: 'File tidak valid',
+            message: 'Harap upload file gambar (JPG, PNG, GIF)',
+          });
+          return;
+        }
+
+        const reader = new FileReader();
+        reader.onload = async (event) => {
+          const result = event.target?.result as string;
+          
+          try {
+            await updateProduct(product.id, { image: result });
+            await loadProducts(); // Refresh products
+            
+            // Log activity
+            if (storage && currentUser) {
+              await storage.createActivityLog({
+                category: 'product',
+                action: 'update',
+                description: `Update foto produk: ${product.name}`,
+                userId: currentUser.id,
+                userName: currentUser.username,
+                branchId: currentBranch || '',
+                details: {
+                  productId: product.id,
+                  productName: product.name,
+                  updatedField: 'image',
+                },
+              });
+            }
+            
+            notify({
+              type: 'success',
+              title: 'Foto berhasil diupload',
+              message: `Foto produk ${product.name} berhasil diperbarui`,
+            });
+          } catch (error) {
+            console.error('Failed to update product image:', error);
+            notify({
+              type: 'error',
+              title: 'Upload foto gagal',
+              message: 'Gagal memperbarui foto produk. Coba lagi ya.',
+            });
+          }
+        };
+        reader.readAsDataURL(file);
+      }
+    };
+    
+    fileInput.click();
+  };
+
+  const handleEdit = (product: any) => {
+    setEditingProduct(product);
+    setImagePreview(product.image || '');
+    setProductImage(product.image || '');
+    setShowModal(true);
+  };
+
   const handleSubmit = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
     const formData = new FormData(e.currentTarget);
+    const costValue = formData.get('cost') as string;
     const data = {
       name: formData.get('name') as string,
       description: formData.get('description') as string,
+      cost: costValue ? parseFloat(costValue) : undefined,
       price: parseFloat(formData.get('price') as string),
       category: formData.get('category') as string,
       stock: parseInt(formData.get('stock') as string),
       barcode: formData.get('barcode') as string,
+      image: productImage,
+      branchId: currentBranch || '',
     };
 
     try {
@@ -57,6 +183,7 @@ export default function Products() {
             description: `Update produk: ${data.name}`,
             userId: currentUser.id,
             userName: currentUser.username,
+            branchId: currentBranch || '',
             details: {
               productId: editingProduct.id,
               productName: data.name,
@@ -76,6 +203,7 @@ export default function Products() {
             description: `Tambah produk baru: ${data.name}`,
             userId: currentUser.id,
             userName: currentUser.username,
+            branchId: currentBranch || '',
             details: {
               productId: newProduct.id,
               productName: data.name,
@@ -88,6 +216,8 @@ export default function Products() {
       }
       setShowModal(false);
       setEditingProduct(null);
+      setProductImage('');
+      setImagePreview('');
       (e.target as HTMLFormElement).reset();
     } catch (error) {
       console.error('Failed to save product:', error);
@@ -97,11 +227,6 @@ export default function Products() {
         message: 'Perubahan produk belum tersimpan. Coba ulangi ya.',
       });
     }
-  };
-
-  const handleEdit = (product: any) => {
-    setEditingProduct(product);
-    setShowModal(true);
   };
 
   // Download template Excel/CSV
@@ -269,6 +394,7 @@ export default function Products() {
             category: categoryId.trim(),
             stock: stock,
             barcode: barcode?.trim() || '',
+            branchId: currentBranch || '',
           };
 
           if (existingProduct) {
@@ -296,6 +422,7 @@ export default function Products() {
           description: `Import produk: ${successCount.created} baru, ${successCount.updated} diupdate`,
           userId: currentUser.id,
           userName: currentUser.username,
+          branchId: currentBranch || '',
           details: {
             totalRows: jsonData.length,
             created: successCount.created,
@@ -339,6 +466,7 @@ export default function Products() {
             description: `Hapus produk: ${product.name}`,
             userId: currentUser.id,
             userName: currentUser.username,
+            branchId: currentBranch || '',
             details: {
               productId: id,
               productName: product.name,
@@ -374,7 +502,11 @@ export default function Products() {
             Produk
           </h1>
           <p style={{ color: '#a0a0b0', fontSize: '16px' }}>
-            {activeTab === 'products' ? 'Kelola daftar produk, stok, dan import data' : 'Atur persentase costing per kategori'}
+            {activeTab === 'products' 
+              ? 'Kelola daftar produk, stok, dan import data' 
+              : activeTab === 'categories'
+              ? 'Kelola kategori produk untuk pengelompokan'
+              : 'Atur persentase costing per kategori'}
           </p>
         </div>
         <div style={{ display: 'flex', gap: '12px', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'flex-end' }}>
@@ -417,6 +549,7 @@ export default function Products() {
       <div style={{ display: 'flex', gap: '12px', marginBottom: '28px', flexWrap: 'wrap' }}>
         {[
           { key: 'products', label: 'Daftar Produk', caption: 'List & stok' },
+          { key: 'categories', label: 'Kategori', caption: 'Kelola kategori' },
           { key: 'costing', label: 'Costing', caption: 'Persentase kategori' },
         ].map((tab) => {
           const isActive = activeTab === tab.key;
@@ -425,7 +558,7 @@ export default function Products() {
               key={tab.key}
               type="button"
               className="card"
-              onClick={() => setActiveTab(tab.key as 'products' | 'costing')}
+              onClick={() => setActiveTab(tab.key as 'products' | 'categories' | 'costing')}
               style={{
                 border: isActive ? '1px solid #00ff88' : '1px solid var(--border-color)',
                 background: isActive ? 'rgba(0, 255, 136, 0.12)' : 'var(--bg-secondary)',
@@ -542,6 +675,14 @@ export default function Products() {
                 <div style={{ display: 'flex', gap: '8px' }}>
                   <button
                     className="btn btn-secondary"
+                    onClick={() => handleQuickImageUpload(product)}
+                    style={{ padding: '10px', fontSize: '13px' }}
+                    title="Upload Foto"
+                  >
+                    <Camera size={16} />
+                  </button>
+                  <button
+                    className="btn btn-secondary"
                     onClick={() => handleEdit(product)}
                     style={{ flex: 1, padding: '10px', fontSize: '13px' }}
                   >
@@ -610,6 +751,8 @@ export default function Products() {
                   onClick={() => {
                     setShowModal(false);
                     setEditingProduct(null);
+                    setProductImage('');
+                    setImagePreview('');
                   }}
                   style={{ padding: '8px', minWidth: 'auto' }}
                 >
@@ -619,6 +762,83 @@ export default function Products() {
 
               <form onSubmit={handleSubmit}>
                 <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
+                  <div>
+                    <label style={{ display: 'block', marginBottom: '8px', fontSize: '14px', fontWeight: 500 }}>
+                      Foto Produk
+                    </label>
+                    <div style={{ display: 'flex', gap: '16px', alignItems: 'flex-start' }}>
+                      <div style={{ flex: 1 }}>
+                        <input
+                          type="file"
+                          accept="image/*"
+                          onChange={handleImageUpload}
+                          style={{ display: 'none' }}
+                          id="product-image-upload"
+                        />
+                        <label
+                          htmlFor="product-image-upload"
+                          className="btn btn-secondary"
+                          style={{
+                            display: 'flex',
+                            alignItems: 'center',
+                            gap: '8px',
+                            cursor: 'pointer',
+                            padding: '10px 16px',
+                            fontSize: '14px',
+                          }}
+                        >
+                          <Camera size={16} />
+                          Upload Foto
+                        </label>
+                        <p style={{ color: '#a0a0b0', fontSize: '12px', marginTop: '4px' }}>
+                          Maksimal 5MB, format: JPG, PNG, GIF
+                        </p>
+                      </div>
+                      {imagePreview && (
+                        <div
+                          style={{
+                            width: '80px',
+                            height: '80px',
+                            borderRadius: '8px',
+                            overflow: 'hidden',
+                            border: '2px solid var(--border-color)',
+                            position: 'relative',
+                          }}
+                        >
+                          <img
+                            src={imagePreview}
+                            alt="Preview"
+                            style={{ width: '100%', height: '100%', objectFit: 'cover' }}
+                          />
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setImagePreview('');
+                              setProductImage('');
+                            }}
+                            style={{
+                              position: 'absolute',
+                              top: '4px',
+                              right: '4px',
+                              background: 'rgba(0, 0, 0, 0.7)',
+                              color: 'white',
+                              border: 'none',
+                              borderRadius: '50%',
+                              width: '20px',
+                              height: '20px',
+                              cursor: 'pointer',
+                              display: 'flex',
+                              alignItems: 'center',
+                              justifyContent: 'center',
+                              fontSize: '12px',
+                            }}
+                          >
+                            ×
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  </div>
                   <div>
                     <label style={{ display: 'block', marginBottom: '8px', fontSize: '14px', fontWeight: 500 }}>
                       Nama Produk *
@@ -646,18 +866,35 @@ export default function Products() {
                   <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '16px' }}>
                     <div>
                       <label style={{ display: 'block', marginBottom: '8px', fontSize: '14px', fontWeight: 500 }}>
-                        Harga *
+                        Harga Beli (Modal)
+                      </label>
+                      <input
+                        type="number"
+                        name="cost"
+                        className="input"
+                        placeholder="Harga beli/modal"
+                        defaultValue={editingProduct?.cost}
+                        step="0.01"
+                        min="0"
+                      />
+                    </div>
+                    <div>
+                      <label style={{ display: 'block', marginBottom: '8px', fontSize: '14px', fontWeight: 500 }}>
+                        Harga Jual *
                       </label>
                       <input
                         type="number"
                         name="price"
                         className="input"
+                        placeholder="Harga jual"
                         defaultValue={editingProduct?.price}
                         step="0.01"
                         min="0"
                         required
                       />
                     </div>
+                  </div>
+                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '16px' }}>
                     <div>
                       <label style={{ display: 'block', marginBottom: '8px', fontSize: '14px', fontWeight: 500 }}>
                         Stok *
@@ -704,6 +941,8 @@ export default function Products() {
                     onClick={() => {
                       setShowModal(false);
                       setEditingProduct(null);
+                      setProductImage('');
+                      setImagePreview('');
                     }}
                     style={{ flex: 1 }}
                   >
@@ -954,6 +1193,10 @@ export default function Products() {
         )}
       </AnimatePresence>
 
+      {activeTab === 'categories' && (
+        <CategoryManager onCategoryCreated={() => loadCategories()} />
+      )}
+
       {activeTab === 'costing' && (
         <motion.div
           initial={{ opacity: 0, y: 20 }}
@@ -1052,6 +1295,7 @@ export default function Products() {
                                   description: `Update costing percentage kategori "${cat.name}" menjadi ${percentage}%`,
                                   userId: currentUser.id,
                                   userName: currentUser.username,
+                                  branchId: currentBranch || '',
                                   details: {
                                     categoryId: cat.id,
                                     categoryName: cat.name,

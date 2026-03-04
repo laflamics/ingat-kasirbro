@@ -10,22 +10,17 @@ import type {
   StorageSnapshot,
   LicensePlanType,
   LicenseStatusState,
-  AccountProfile,
+  Branch,
+  SyncEvent,
 } from '@/types';
-import { initializeStorage, getStorage, resetStorage } from '@/storage';
+import { initializeStorage, resetStorage } from '@/storage';
 import { RedisStorage } from '@/storage/redis';
 import type { IStorage } from '@/storage/base';
 import { getLocalReceiptLogo, setLocalReceiptLogo } from '@/storage/receiptLogo';
-import { getDeviceProfile } from '@/lib/device';
-import {
-  saveLicenseRecord,
-  fetchLicenseRecord,
-  appendLicenseLog,
-  syncUserLicenseToUpstash,
-  type LicenseRecord,
-} from '@/lib/licenseStore';
 
-let autoSyncTimer: number | null = null;
+// ============================================================================
+// HELPER FUNCTIONS
+// ============================================================================
 
 const applyLocalReceiptLogo = (settings: AppSettings): AppSettings => {
   if (settings.storageType === 'redis') {
@@ -45,54 +40,9 @@ const sanitizeSettingsPayload = (settings: Partial<AppSettings>, target: Storage
   return settings;
 };
 
-const TRIAL_DURATION_DAYS = 7;
-
-const getLicenseDurationDays = (type: LicensePlanType): number => {
-  switch (type) {
-    case 'trial':
-    case 'weekly':
-      return 7;
-    case 'monthly':
-      return 30;
-    case 'yearly':
-      return 365;
-    case 'lifetime':
-      return 365 * 30;
-    default:
-      return 7;
-  }
-};
-
-const isLifetimePlan = (type: LicensePlanType) => type === 'lifetime';
-
-const buildLicenseRecord = (
-  code: string,
-  type: LicensePlanType,
-  status: LicenseRecord['status'],
-  deviceId: string,
-  expiresAt: string | undefined,
-  account: AccountProfile
-): LicenseRecord => {
-  const now = new Date().toISOString();
-  return {
-    code,
-    type,
-    status,
-    durationDays: getLicenseDurationDays(type),
-    createdAt: now,
-    updatedAt: now,
-    activatedAt: status === 'active' ? now : undefined,
-    expiresAt,
-    deviceId,
-    accountName: account.accountId,
-    outletName: account.outletName,
-    ownerName: account.ownerName,
-    ownerEmail: account.ownerEmail,
-    ownerPhone: account.ownerPhone,
-    staff: account.staff,
-    lastSyncedAt: now,
-  };
-};
+// ============================================================================
+// APP STATE INTERFACE
+// ============================================================================
 
 interface AppState {
   // Storage
@@ -108,6 +58,9 @@ interface AppState {
   products: Product[];
   categories: Category[];
   orders: Order[];
+  tables: any[];
+  stockMovements: any[];
+  activityLogs: any[];
   settings: AppSettings;
   isSyncing: boolean;
   lastSyncReport: SyncReport | null;
@@ -121,12 +74,45 @@ interface AppState {
     price: number;
   }>;
 
-  // Actions
+  // Multi-Branch & Sync
+  currentBranch: string | null;
+  branches: Branch[];
+  syncQueue: SyncEvent[];
+  syncListeners: Map<string, Set<Function>>;
+
+  // License
+  licenseStatus: LicenseStatusState;
+  licenseType?: LicensePlanType;
+  licenseExpiresAt?: string;
+  licenseMessage?: string;
+  isLicenseModalOpen: boolean;
+  isLicenseRequesting: boolean;
+
+  // ========================================================================
+  // ACTIONS
+  // ========================================================================
+
+  // Core
   initialize: (settings?: AppSettings) => Promise<void>;
   switchStorage: (type: StorageType, redisUrl?: string, redisToken?: string) => Promise<void>;
   syncNow: () => Promise<void>;
   setCurrentUser: (user: User | null) => void;
-  login: (username: string, password?: string) => Promise<User | null>;
+
+  // Branch Management
+  setCurrentBranch: (branchId: string) => void;
+  loadBranches: () => Promise<void>;
+  getUserBranches: (userId: string) => Promise<Branch[]>;
+  createBranch: (branch: Omit<Branch, 'id' | 'createdAt'>) => Promise<Branch>;
+  updateBranch: (id: string, branch: Partial<Branch>) => Promise<Branch>;
+  deleteBranch: (id: string) => Promise<void>;
+
+  // Event Subscription
+  subscribeToDelta: (entity: string, callback: (event: SyncEvent) => void) => () => void;
+  unsubscribeFromDelta: (entity: string, callback: (event: SyncEvent) => void) => void;
+  getSyncEvents: (since: number) => SyncEvent[];
+
+  // Auth
+  login: (email: string, password?: string) => Promise<User | null>;
 
   // Users
   loadUsers: () => Promise<void>;
@@ -150,6 +136,23 @@ interface AppState {
   loadOrders: () => Promise<void>;
   createOrder: (order: Omit<Order, 'id' | 'createdAt'>) => Promise<Order>;
   updateOrder: (id: string, order: Partial<Order>) => Promise<Order>;
+  deleteOrder: (id: string) => Promise<void>;
+
+  // Tables
+  loadTables: () => Promise<void>;
+  createTable: (table: any) => Promise<any>;
+  updateTable: (id: string, table: Partial<any>) => Promise<any>;
+  deleteTable: (id: string) => Promise<void>;
+
+  // Stock Movements
+  loadStockMovements: () => Promise<void>;
+  createStockMovement: (movement: any) => Promise<any>;
+  updateStockMovement: (id: string, movement: Partial<any>) => Promise<any>;
+  deleteStockMovement: (id: string) => Promise<void>;
+
+  // Activity Logs
+  loadActivityLogs: () => Promise<void>;
+  createActivityLog: (log: any) => Promise<any>;
 
   // Cart
   addToCart: (product: Product, quantity?: number) => void;
@@ -162,64 +165,21 @@ interface AppState {
   updateSettings: (settings: Partial<AppSettings>) => Promise<void>;
 
   // License
-  licenseStatus: LicenseStatusState;
-  licenseType?: LicensePlanType;
-  licenseExpiresAt?: string;
-  licenseMessage?: string;
-  isLicenseModalOpen: boolean;
-  isLicenseRequesting: boolean;
   ensureLicense: () => Promise<void>;
   refreshLicenseStatus: (options?: { force?: boolean }) => Promise<void>;
   activateLicenseCode: (code: string) => Promise<void>;
+  initializeBatchSync: (redisUrl: string, redisToken: string, userId: string) => Promise<void>;
+  scheduleBatchSync: (userId: string) => void;
 }
 
+// ============================================================================
+// STORE IMPLEMENTATION
+// ============================================================================
+
 export const useStore = create<AppState>((set, get) => {
-  const pushLocalToRedis = async (options: { silent?: boolean } = {}): Promise<SyncReport | null> => {
-    const { storage, settings } = get();
-    if (!storage) throw new Error('Storage belum siap');
-    if (settings.storageType !== 'local') {
-      return null;
-    }
-    if (!settings.redisUrl || !settings.redisToken) {
-      throw new Error('Redis URL & token belum diisi');
-    }
-
-    if (!options.silent) {
-      set({ isSyncing: true, syncError: null });
-    }
-
-    try {
-      const redisStorage = new RedisStorage(settings.redisUrl, settings.redisToken);
-      await redisStorage.initialize();
-      const snapshot = await storage.exportSnapshot();
-      const report = await redisStorage.importSnapshot(snapshot);
-      const updatedSettings = await storage.updateSettings({
-        lastSyncedAt: new Date().toISOString(),
-        lastSyncDirection: 'local_to_redis',
-      });
-      set({
-        settings: applyLocalReceiptLogo(updatedSettings),
-        lastSyncReport: report,
-        syncError: null,
-      });
-      return report;
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      console.error('Sinkronisasi gagal:', error);
-      set({ syncError: message });
-      throw error;
-    } finally {
-      if (!options.silent) {
-        set({ isSyncing: false });
-      }
-    }
-  };
-
-  const shouldForceLicenseModal = (status: LicenseStatusState, expiresAt?: string) => {
-    if (status === 'revoked' || status === 'expired') return true;
-    if (!expiresAt) return status === 'unknown';
-    return new Date(expiresAt).getTime() <= Date.now();
-  };
+  // ========================================================================
+  // INTERNAL HELPERS
+  // ========================================================================
 
   const syncLicenseStateFromSettings = (settings: AppSettings) => {
     const status = settings.licenseStatus || 'unknown';
@@ -228,799 +188,1110 @@ export const useStore = create<AppState>((set, get) => {
       licenseType: settings.licenseType,
       licenseExpiresAt: settings.licenseExpiresAt,
       licenseMessage: settings.licenseMessage,
-      isLicenseModalOpen: shouldForceLicenseModal(status, settings.licenseExpiresAt),
+      isLicenseModalOpen: false,
     });
   };
 
-  const persistLicenseSettings = async (payload: Partial<AppSettings>) => {
-    const storage = get().storage;
-    if (!storage) {
-      console.warn('Storage belum siap untuk simpan license state');
-      return;
-    }
-    await storage.updateSettings(payload);
-    const merged = applyLocalReceiptLogo({
-      ...get().settings,
-      ...payload,
-    });
-    set({ settings: merged });
-    syncLicenseStateFromSettings(merged);
-  };
-
-  const buildAccountProfile = (): AccountProfile => {
-    const { settings, users } = get();
-    
-    // Ambil user pertama (biasanya admin atau user pertama yang dibuat)
-    const firstUser = users.length > 0 ? users[0] : null;
-    const adminUser = users.find(u => u.role === 'admin') || firstUser;
-    const ownerUser = adminUser || firstUser;
-    
-    return {
-      accountId: settings.companyName || 'default',
-      outletName: settings.companyName,
-      ownerName: ownerUser?.username || settings.companyName,
-      ownerEmail: ownerUser?.email,
-      ownerPhone: ownerUser?.phone,
-      staff: users.map((user) => ({
-        userId: user.id,
-        role: user.role,
-        name: user.name || user.username,
-        username: user.username,
-      })),
-    };
-  };
-
-  const syncPendingTrialWithServer = async () => {
-    const { settings } = get();
-    if (
-      !settings.licensePendingSync ||
-      !settings.licenseCode ||
-      settings.licenseStatus !== 'trial'
-    ) {
-      return;
-    }
-    const device = getDeviceProfile();
-    const account = buildAccountProfile();
-    const expiresAt =
-      settings.licenseExpiresAt ||
-      new Date(Date.now() + TRIAL_DURATION_DAYS * 86400000).toISOString();
-    const record = buildLicenseRecord(
-      settings.licenseCode,
-      'trial',
-      'active',
-      device.deviceId,
-      expiresAt,
-      account
-    );
-    try {
-      await saveLicenseRecord(record);
-      await persistLicenseSettings({
-        licensePendingSync: false,
-        licenseLastSyncedAt: record.lastSyncedAt,
-        licenseMessage: 'Trial aktif.',
+  const syncLicenseStateFromCurrentUser = (currentUser: User | null) => {
+    if (!currentUser) {
+      set({
+        licenseStatus: 'unknown',
+        licenseType: undefined,
+        licenseExpiresAt: undefined,
+        licenseMessage: undefined,
+        isLicenseModalOpen: false,
       });
-    } catch (error) {
-      console.warn('Sync trial ke server gagal:', error);
+      return;
     }
-  };
 
-  const issueTrial = async (preferOnline: boolean) => {
-    const device = getDeviceProfile();
-    const account = buildAccountProfile();
-    
-    // Generate license code dari email user pertama langsung (normalized)
-    // Key format: license:<email> (bukan TRIAL- prefix)
-    if (!account.ownerEmail) {
-      throw new Error('Email owner diperlukan untuk membuat license');
-    }
-    const code = account.ownerEmail.toLowerCase().trim();
-    const expiresAt = new Date(Date.now() + TRIAL_DURATION_DAYS * 86400000).toISOString();
-    const record = buildLicenseRecord(
-      code,
-      'trial',
-      'active',
-      device.deviceId,
-      expiresAt,
-      account
-    );
-    let pendingSync = false;
-    if (preferOnline) {
-      try {
-        await saveLicenseRecord(record);
-      } catch (error) {
-        pendingSync = true;
-        console.warn('Trial online gagal sync ke server:', error);
-      }
+    if (currentUser.role === 'owner') {
+      const status = currentUser.licenseStatus || 'unknown';
+      set({
+        licenseStatus: status,
+        licenseType: undefined,
+        licenseExpiresAt: currentUser.licenseExpiresAt,
+        licenseMessage: undefined,
+        isLicenseModalOpen: false,
+      });
     } else {
-      pendingSync = true;
-      try {
-        await saveLicenseRecord(record);
-        pendingSync = false;
-      } catch {
-        // tetap pending
-      }
+      const settings = get().settings;
+      syncLicenseStateFromSettings(settings);
     }
-    await persistLicenseSettings({
-      licenseCode: code,
-      licenseToken: code,
-      licenseType: 'trial',
-      licenseStatus: 'trial',
-      licenseExpiresAt: expiresAt,
-      licenseDeviceId: device.deviceId,
-      licenseMessage: pendingSync
-        ? 'Trial aktif offline. Akan sync otomatis ketika online.'
-        : 'Trial aktif.',
-      licensePendingSync: pendingSync,
-      licenseLastSyncedAt: pendingSync ? undefined : new Date().toISOString(),
+  };
+
+  const persistLicenseSettings = async (licenseData: any) => {
+    const storage = get().storage;
+    if (!storage) return;
+
+    const currentSettings = get().settings;
+    const updatedSettings = await storage.updateSettings({
+      ...currentSettings,
+      licenseCode: licenseData.licenseCode,
+      licenseToken: licenseData.licenseToken,
+      licenseType: licenseData.licenseType,
+      licenseStatus: licenseData.licenseStatus,
+      licenseExpiresAt: licenseData.licenseExpiresAt,
+      licenseDeviceId: licenseData.licenseDeviceId,
+      licenseMessage: licenseData.licenseMessage,
+      licensePendingSync: licenseData.licensePendingSync,
+      licenseLastSyncedAt: licenseData.licenseLastSyncedAt,
     });
+
+    set({ settings: applyLocalReceiptLogo(updatedSettings) });
+    syncLicenseStateFromSettings(updatedSettings);
   };
 
-  const requestTrial = async () => {
-    await issueTrial(true);
-  };
-
-  const startOfflineTrial = async () => {
-    await issueTrial(false);
-  };
-
-  const scheduleAutoSync = () => {
-    if (typeof window === 'undefined') return;
-    if (autoSyncTimer) {
-      window.clearInterval(autoSyncTimer);
-      autoSyncTimer = null;
-    }
-    const settings = get().settings;
-    if (settings.storageType !== 'local') {
-      return;
-    }
-    if (!settings.redisUrl || !settings.redisToken) {
-      return;
-    }
-    const intervalHours = settings.autoSyncIntervalHours ?? 6;
-    if (!intervalHours || intervalHours <= 0) return;
-
-    const intervalMs = Math.max(intervalHours, 1) * 60 * 60 * 1000;
-    autoSyncTimer = window.setInterval(() => {
-      pushLocalToRedis({ silent: true }).catch(error => {
-        console.debug('Auto sync skip:', error);
-      });
-    }, intervalMs);
-  };
+  // ========================================================================
+  // RETURN STORE OBJECT
+  // ========================================================================
 
   return {
-  storage: null,
-  storageType: 'local',
-  isInitialized: false,
-  isSyncing: false,
-  currentUser: null,
-  users: [],
-  products: [],
-  categories: [],
-  orders: [],
-  settings: {
+    // Initial state
+    storage: null,
     storageType: 'local',
-    taxRate: 0.1,
-    currency: 'IDR',
-    companyName: 'Noxtiz Culinary Lab',
-  },
-  lastSyncReport: null,
-  syncError: null,
-  cart: [],
-  licenseStatus: 'unknown',
-  licenseType: undefined,
-  licenseExpiresAt: undefined,
-  licenseMessage: undefined,
-  isLicenseModalOpen: false,
-  isLicenseRequesting: false,
+    isInitialized: false,
+    isSyncing: false,
+    currentUser: null,
+    users: [],
+    products: [],
+    categories: [],
+    orders: [],
+    tables: [],
+    stockMovements: [],
+    activityLogs: [],
+    settings: {
+      storageType: 'local',
+      taxRate: 0.1,
+      taxDisplayMode: 'include_hide',
+      currency: 'IDR',
+      companyName: 'Ingat Kasir',
+      storeName: 'Toko Saya',
+      storeAddress: '',
+      storePhone: '',
+      voidPin: '',
+    },
+    lastSyncReport: null,
+    syncError: null,
+    cart: [],
+    currentBranch: null,
+    branches: [],
+    syncQueue: [],
+    syncListeners: new Map(),
+    licenseStatus: 'unknown',
+    licenseType: undefined,
+    licenseExpiresAt: undefined,
+    licenseMessage: undefined,
+    isLicenseModalOpen: false,
+    isLicenseRequesting: false,
 
-  initialize: async (settings?: AppSettings) => {
-    const currentSettings = settings || get().settings;
-    const storage = await initializeStorage(currentSettings);
-    const loadedSettings = applyLocalReceiptLogo(await storage.getSettings());
+    // ====================================================================
+    // CORE ACTIONS
+    // ====================================================================
 
-    set({
-      storage,
-      storageType: loadedSettings.storageType,
-      settings: loadedSettings,
-      isInitialized: true,
-      isSyncing: false,
-      lastSyncReport: null,
-      syncError: null,
-    });
-    syncLicenseStateFromSettings(loadedSettings);
+    initialize: async (settings?: AppSettings) => {
+      try {
+        console.log('[INIT] Initializing storage...');
+        
+        // CRITICAL: Restore storage preference from localStorage FIRST
+        let currentSettings = settings || get().settings;
+        
+        if (typeof window !== 'undefined' && window.localStorage && !settings) {
+          try {
+            const savedStoragePreference = localStorage.getItem('catatan-harianku-storage-preference');
+            if (savedStoragePreference) {
+              const preference = JSON.parse(savedStoragePreference);
+              console.log('[INIT] Restoring storage preference:', preference.storageType);
+              
+              // Merge saved preference with current settings
+              currentSettings = {
+                ...currentSettings,
+                storageType: preference.storageType,
+                redisUrl: preference.redisUrl,
+                redisToken: preference.redisToken,
+              };
+              
+              console.log('[INIT] ✅ Storage preference restored:', currentSettings.storageType);
+            }
+          } catch (error) {
+            console.warn('[INIT] Failed to restore storage preference:', error);
+          }
+        }
 
-    // Load initial data
-    await Promise.all([
-      get().loadUsers(),
-      get().loadProducts(),
-      get().loadCategories(),
-      get().loadOrders(),
-    ]);
+        if (currentSettings.storageType === 'redis' && (!currentSettings.redisUrl || !currentSettings.redisToken)) {
+          throw new Error('Redis URL dan token wajib diisi untuk storage type Redis');
+        }
 
-    scheduleAutoSync();
-    await get().ensureLicense().catch((error) => {
-      console.warn('Inisialisasi lisensi gagal:', error);
-    });
-  },
+        console.log('[INIT] Storage type:', currentSettings.storageType);
+        const storage = await initializeStorage(currentSettings);
+        const loadedSettings = applyLocalReceiptLogo(await storage.getSettings());
 
-  switchStorage: async (type: StorageType, redisUrl?: string, redisToken?: string) => {
-    const currentStorage = get().storage;
-    const currentSettings = get().settings;
-    const previousType = currentSettings.storageType;
-    const redisChanged =
-      type === 'redis' &&
-      (!!redisUrl && !!redisToken) &&
-      (redisUrl !== currentSettings.redisUrl || redisToken !== currentSettings.redisToken);
+        set({
+          storage,
+          storageType: loadedSettings.storageType,
+          settings: loadedSettings,
+          isInitialized: true,
+          isSyncing: false,
+          lastSyncReport: null,
+          syncError: null,
+        });
+        syncLicenseStateFromSettings(loadedSettings);
 
-    let snapshot: StorageSnapshot | null = null;
-    if (currentStorage && (previousType !== type || redisChanged)) {
-      snapshot = await currentStorage.exportSnapshot();
-    }
+        // ⚠️ NO localStorage persistence for auth users
+        // Owner auth comes from Upstash Redis, staff auth from local storage
+        // Session is kept in memory only - user must login again on page refresh
 
-    resetStorage();
+        // Load initial data only if branch is selected
+        const currentBranch = get().currentBranch;
+        if (currentBranch) {
+          console.log('[INIT] Loading initial data for branch:', currentBranch);
+          await Promise.all([
+            get().loadUsers(),
+            get().loadProducts(),
+            get().loadCategories(),
+            get().loadOrders(),
+          ]);
+        } else {
+          console.log('[INIT] No branch selected, skipping data load');
+          // Still load users for login purposes
+          await get().loadUsers();
+        }
 
-    const newSettings: AppSettings = {
-      ...currentSettings,
-      storageType: type,
-      redisUrl,
-      redisToken,
-    };
+        console.log('[INIT] ✅ Storage initialized successfully');
 
-    if (type === 'redis') {
-      setLocalReceiptLogo(currentSettings.receiptLogo || getLocalReceiptLogo());
-    }
+        await get().ensureLicense().catch((error) => {
+          console.warn('[INIT] License check failed (non-blocking):', error);
+        });
+      } catch (error) {
+        console.error('[INIT] ❌ Storage initialization failed:', error);
+        set({ isInitialized: false, storage: null });
+        throw error instanceof Error ? error : new Error('Gagal menginisialisasi storage');
+      }
+    },
 
-    const storage = await initializeStorage(newSettings);
+    switchStorage: async (type: StorageType, redisUrl?: string, redisToken?: string) => {
+      try {
+        console.log('[STORAGE] Switching storage:', { type, hasRedisUrl: !!redisUrl, hasRedisToken: !!redisToken });
 
-    if (snapshot) {
-      const report = await storage.importSnapshot(snapshot);
-      set({ lastSyncReport: report });
-    } else {
-      set({ lastSyncReport: null });
-    }
+        const currentStorage = get().storage;
+        const currentSettings = get().settings;
+        const previousType = currentSettings.storageType;
 
-    const syncedAt = snapshot ? new Date().toISOString() : currentSettings.lastSyncedAt;
+        if (type === 'redis' && (!redisUrl || !redisToken)) {
+          throw new Error('Redis URL dan token wajib diisi untuk switch ke server');
+        }
 
-    const updatedSettings = await storage.updateSettings(
-      sanitizeSettingsPayload(
-        {
+        if (type === 'redis') {
+          console.log('[STORAGE] Testing Redis connection...');
+          try {
+            const testStorage = new RedisStorage(redisUrl!, redisToken!);
+            await testStorage.initialize();
+            console.log('[STORAGE] ✅ Redis connection test passed');
+          } catch (testError) {
+            console.error('[STORAGE] ❌ Redis connection test failed:', testError);
+            throw new Error(`Koneksi ke server Redis gagal: ${testError instanceof Error ? testError.message : 'Unknown error'}`);
+          }
+        }
+
+        const redisChanged =
+          type === 'redis' &&
+          (!!redisUrl && !!redisToken) &&
+          (redisUrl !== currentSettings.redisUrl || redisToken !== currentSettings.redisToken);
+
+        let snapshot: StorageSnapshot | null = null;
+        if (currentStorage && (previousType !== type || redisChanged)) {
+          console.log('[STORAGE] Exporting snapshot from current storage...');
+          snapshot = await currentStorage.exportSnapshot();
+        }
+
+        resetStorage();
+
+        const newSettings: AppSettings = {
           ...currentSettings,
           storageType: type,
           redisUrl,
           redisToken,
-          lastSyncedAt: syncedAt,
-          lastSyncDirection: snapshot
-            ? type === 'redis'
-              ? 'local_to_redis'
-              : 'redis_to_local'
-            : currentSettings.lastSyncDirection,
-        },
-        type
-      )
-    );
+        };
 
-    const mergedUpdatedSettings = applyLocalReceiptLogo(updatedSettings);
-
-    set({
-      storage,
-      storageType: mergedUpdatedSettings.storageType,
-      settings: mergedUpdatedSettings,
-    });
-
-    await Promise.all([
-      get().loadUsers(),
-      get().loadProducts(),
-      get().loadCategories(),
-      get().loadOrders(),
-    ]);
-
-    set({ isInitialized: true });
-    scheduleAutoSync();
-    await get().ensureLicense().catch((error) => {
-      console.warn('Lisensi gagal setelah ganti storage:', error);
-    });
-  },
-
-  syncNow: async () => {
-    await pushLocalToRedis();
-  },
-
-  setCurrentUser: (user: User | null) => {
-    set({ currentUser: user });
-  },
-
-  login: async (email: string, password?: string) => {
-    try {
-      // Ensure storage is initialized
-      if (!get().storage) {
-        await get().initialize();
-      }
-      
-      // Load users
-      await get().loadUsers();
-      const users = get().users;
-      
-      // Find user by email (case-insensitive)
-      const emailLower = email.toLowerCase().trim();
-      const user = users.find(u => u.email.toLowerCase() === emailLower && u.isActive);
-      if (user) {
-        // Check password if provided
-        if (password !== undefined) {
-          if (!user.password || user.password !== password) {
-            throw new Error('Password salah');
-          }
-        } else if (user.password) {
-          // User has password but none provided
-          throw new Error('Password diperlukan');
+        if (type === 'redis') {
+          setLocalReceiptLogo(currentSettings.receiptLogo || getLocalReceiptLogo());
         }
-        set({ currentUser: user });
-        
-        // Sync user/license data ke Upstash (background, tidak block login)
-        const device = getDeviceProfile();
-        const account = buildAccountProfile();
-        const { settings } = get();
-        
-        syncUserLicenseToUpstash({
-          deviceId: device.deviceId,
-          accountId: account.accountId,
-          outletName: account.outletName,
-          ownerName: account.ownerName,
-          ownerPhone: account.ownerPhone,
-          ownerEmail: account.ownerEmail,
-          staff: account.staff,
-          licenseCode: settings.licenseCode,
-          licenseStatus: settings.licenseStatus as 'trial' | 'active' | 'expired' | 'revoked' | undefined,
-          licenseType: settings.licenseType,
-          licenseExpiresAt: settings.licenseExpiresAt,
-        }).catch((err) => {
-          console.warn('Sync user data ke Upstash gagal (akan retry saat online):', err);
+
+        console.log('[STORAGE] Initializing new storage...');
+        const storage = await initializeStorage(newSettings);
+
+        if (snapshot) {
+          console.log('[STORAGE] Importing snapshot to new storage...');
+          const report = await storage.importSnapshot(snapshot);
+          set({ lastSyncReport: report });
+        } else {
+          set({ lastSyncReport: null });
+        }
+
+        const syncedAt = snapshot ? new Date().toISOString() : currentSettings.lastSyncedAt;
+
+        const updatedSettings = await storage.updateSettings(
+          sanitizeSettingsPayload(
+            {
+              ...currentSettings,
+              storageType: type,
+              redisUrl,
+              redisToken,
+              lastSyncedAt: syncedAt,
+              lastSyncDirection: snapshot
+                ? type === 'redis'
+                  ? 'local_to_redis'
+                  : 'redis_to_local'
+                : currentSettings.lastSyncDirection,
+            },
+            type
+          )
+        );
+
+        const mergedUpdatedSettings = applyLocalReceiptLogo(updatedSettings);
+
+        set({
+          storage,
+          storageType: mergedUpdatedSettings.storageType,
+          settings: mergedUpdatedSettings,
         });
+
+        console.log('[STORAGE] Loading data from new storage...');
         
-        return user;
-      }
-      throw new Error('Email tidak ditemukan atau tidak aktif');
-    } catch (error) {
-      console.error('Login error:', error);
-      throw error;
-    }
-  },
+        // CRITICAL: If switching to Redis, clear all local storage data to prevent data leakage
+        if (type === 'redis') {
+          console.log('[STORAGE] ⚠️ Clearing local storage data (switching to Redis)...');
+          if (typeof window !== 'undefined' && window.localStorage) {
+            // Clear all app data from localStorage (but NOT storage preference)
+            const keysToRemove = [
+              'catatan-harianku-current-user',
+              'catatan-harianku-current-branch',
+              'catatan-harianku-products',
+              'catatan-harianku-orders',
+              'catatan-harianku-categories',
+              'catatan-harianku-customers',
+              'catatan-harianku-users',
+              'catatan-harianku-tables',
+              'catatan-harianku-stock-movements',
+              'catatan-harianku-activity-logs',
+              'catatan-harianku-settings',
+            ];
+            
+            for (const key of keysToRemove) {
+              localStorage.removeItem(key);
+              console.log('[STORAGE] Removed local key:', key);
+            }
+            
+            // Also clear any other keys that might contain app data
+            const allKeys = Object.keys(localStorage);
+            for (const key of allKeys) {
+              if (key.includes('catatan') || key.includes('pos') || key.includes('branch')) {
+                // NEVER remove storage preference!
+                if (key !== 'catatan-harianku-storage-preference') {
+                  localStorage.removeItem(key);
+                  console.log('[STORAGE] Removed local key:', key);
+                }
+              }
+            }
+          }
+          console.log('[STORAGE] ✅ Local storage cleared (preference preserved)');
+        }
+        
+        // Auto-create default branch if current user has no branches
+        const currentUser = get().currentUser;
+        if (currentUser) {
+          const branches = await get().getUserBranches(currentUser.id);
+          if (!branches || branches.length === 0) {
+            console.log('[STORAGE] No branches found, creating default branch...');
+            try {
+              const defaultBranch = await get().createBranch({
+                name: 'Cabang Utama',
+                location: 'Lokasi Utama',
+                code: 'MAIN',
+                ownerId: currentUser.id,
+                managers: [currentUser.id],
+              });
+              console.log('[STORAGE] ✅ Default branch created:', defaultBranch.id);
+              set({ currentBranch: defaultBranch.id });
+            } catch (err) {
+              console.error('[STORAGE] ❌ Failed to create default branch:', err);
+            }
+          } else if (branches.length > 0 && !get().currentBranch) {
+            // Set first branch as current if none selected
+            set({ currentBranch: branches[0].id });
+          }
+        }
+        
+        // Only load data if branch is selected
+        const currentBranch = get().currentBranch;
+        if (currentBranch) {
+          await Promise.all([
+            get().loadUsers(),
+            get().loadProducts(),
+            get().loadCategories(),
+            get().loadOrders(),
+          ]);
+        } else {
+          // Still load users for login purposes
+          await get().loadUsers();
+        }
 
-  loadUsers: async () => {
-    const storage = get().storage;
-    if (!storage) {
-      console.warn('Storage not initialized, initializing...');
-      await get().initialize();
-      const newStorage = get().storage;
-      if (!newStorage) {
-        throw new Error('Failed to initialize storage');
+        set({ isInitialized: true });
+
+        console.log('[STORAGE] ✅ Storage switched successfully to:', type);
+
+        // CRITICAL: Save storage preference to localStorage so it persists across refreshes
+        if (typeof window !== 'undefined' && window.localStorage) {
+          try {
+            const storagePreference = {
+              storageType: type,
+              redisUrl: type === 'redis' ? redisUrl : undefined,
+              redisToken: type === 'redis' ? redisToken : undefined,
+            };
+            localStorage.setItem('catatan-harianku-storage-preference', JSON.stringify(storagePreference));
+            console.log('[STORAGE] ✅ Storage preference saved:', storagePreference.storageType);
+          } catch (error) {
+            console.error('[STORAGE] ❌ Failed to save storage preference:', error);
+          }
+        }
+
+        await get().ensureLicense().catch((error) => {
+          console.warn('[STORAGE] License check failed after storage switch (non-blocking):', error);
+        });
+      } catch (error) {
+        console.error('[STORAGE] ❌ Storage switch failed:', error);
+        resetStorage();
+        set({ storage: null, isInitialized: false });
+        throw error instanceof Error ? error : new Error('Gagal mengganti storage');
       }
-      const users = await newStorage.getUsers();
+    },
+
+    syncNow: async () => {
+      const { storage, settings } = get();
+      if (!storage) throw new Error('Storage belum siap');
+      if (settings.storageType !== 'local') {
+        return;
+      }
+      if (!settings.redisUrl || !settings.redisToken) {
+        throw new Error('Redis URL & token belum diisi');
+      }
+
+      set({ isSyncing: true, syncError: null });
+
+      try {
+        const redisStorage = new RedisStorage(settings.redisUrl, settings.redisToken);
+        await redisStorage.initialize();
+        const snapshot = await storage.exportSnapshot();
+        const report = await redisStorage.importSnapshot(snapshot);
+        const updatedSettings = await storage.updateSettings({
+          lastSyncedAt: new Date().toISOString(),
+          lastSyncDirection: 'local_to_redis',
+        });
+        set({
+          settings: applyLocalReceiptLogo(updatedSettings),
+          lastSyncReport: report,
+          syncError: null,
+        });
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        console.error('Sinkronisasi gagal:', error);
+        set({ syncError: message });
+        throw error;
+      } finally {
+        set({ isSyncing: false });
+      }
+    },
+
+    setCurrentUser: (user: User | null) => {
+      set({ currentUser: user });
+      syncLicenseStateFromCurrentUser(user);
+      // ⚠️ NO localStorage persistence for auth users
+      // Owner auth comes from Upstash Redis, staff auth from local storage
+      // Session is kept in memory only
+    },
+
+    // ====================================================================
+    // AUTH
+    // ====================================================================
+
+    login: async (email: string, password?: string) => {
+      try {
+        console.log('[AUTH] Login attempt:', { email, hasPassword: !!password });
+
+        const { authenticateWithRedis, inheritOwnerLicense } = await import('@/lib/redisAuth');
+        
+        // Try Redis authentication first (for owner users)
+        let redisUser = await authenticateWithRedis(email);
+
+        if (redisUser) {
+          console.log('[AUTH] ✅ Redis authentication successful:', redisUser.email);
+          redisUser = await inheritOwnerLicense(redisUser) as typeof redisUser;
+          set({ currentUser: redisUser });
+          await persistLicenseSettings(redisUser.licenseData);
+          console.log('[AUTH] ✅ Login successful for user:', redisUser.email);
+          return redisUser;
+        }
+
+        // If Redis auth failed, try local storage (for staff users)
+        console.log('[AUTH] Redis auth failed, trying local storage for staff user...');
+        const storage = get().storage;
+        if (!storage) {
+          console.log('[AUTH] ❌ Storage not initialized');
+          throw new Error('Email tidak ditemukan di sistem. Silakan hubungi administrator.');
+        }
+
+        // Load users from storage
+        await get().loadUsers();
+        const users = get().users;
+        
+        // Find user by email
+        const localUser = users.find(u => u.email.toLowerCase() === email.toLowerCase());
+        
+        if (!localUser) {
+          console.log('[AUTH] ❌ User not found in local storage:', email);
+          throw new Error('Email tidak ditemukan di sistem. Silakan hubungi administrator.');
+        }
+
+        // Validate password for staff users
+        if (password && localUser.password !== password) {
+          console.log('[AUTH] ❌ Invalid password for user:', email);
+          throw new Error('Password salah. Silakan coba lagi.');
+        }
+
+        console.log('[AUTH] ✅ Local storage authentication successful:', localUser.email);
+        
+        // Get owner's Redis credentials for staff user
+        let ownerRedisUrl: string | undefined;
+        let ownerRedisToken: string | undefined;
+        
+        if (localUser.role !== 'owner') {
+          console.log('[AUTH] Staff user detected, fetching owner Redis credentials...');
+          try {
+            // Get current settings which should have owner's Redis credentials
+            const currentSettings = get().settings;
+            if (currentSettings.storageType === 'redis' && currentSettings.redisUrl && currentSettings.redisToken) {
+              ownerRedisUrl = currentSettings.redisUrl;
+              ownerRedisToken = currentSettings.redisToken;
+              console.log('[AUTH] ✅ Owner Redis credentials found in settings');
+            } else {
+              console.warn('[AUTH] Owner Redis credentials not found in settings');
+            }
+          } catch (err) {
+            console.warn('[AUTH] Failed to fetch owner Redis credentials:', err);
+          }
+        }
+
+        // Prepare user object with Redis credentials
+        const userWithRedis = {
+          ...localUser,
+          ownerRedisUrl,
+          ownerRedisToken,
+        };
+
+        set({ currentUser: userWithRedis });
+        console.log('[AUTH] ✅ Login successful for user:', localUser.email);
+        return userWithRedis;
+      } catch (error) {
+        console.error('[AUTH] ❌ Login error:', error);
+        throw error instanceof Error ? error : new Error('Login gagal. Silakan coba lagi.');
+      }
+    },
+
+    // ====================================================================
+    // USERS
+    // ====================================================================
+
+    loadUsers: async () => {
+      const storage = get().storage;
+      if (!storage) {
+        console.warn('[USERS] Storage not initialized, initializing...');
+        await get().initialize();
+        const newStorage = get().storage;
+        if (!newStorage) {
+          throw new Error('Failed to initialize storage');
+        }
+        const users = await newStorage.getUsers();
+        set({ users });
+        return;
+      }
+      const users = await storage.getUsers();
       set({ users });
-      return;
-    }
-    const users = await storage.getUsers();
-    set({ users });
-  },
+    },
 
-  createUser: async (user) => {
-    const storage = get().storage;
-    if (!storage) throw new Error('Storage not initialized');
-    
-    // Validasi email harus unique (case-insensitive)
-    if (!user.email || !user.email.trim()) {
-      throw new Error('Email wajib diisi');
-    }
-    
-    const emailLower = user.email.toLowerCase().trim();
-    await get().loadUsers();
-    const existingUsers = get().users;
-    
-    // Untuk create user baru, cukup cek apakah email sudah digunakan
-    // (user baru belum punya id, jadi tidak perlu cek id)
-    const emailExists = existingUsers.some(
-      u => u.email.toLowerCase() === emailLower
-    );
-    
-    if (emailExists) {
-      throw new Error('Email sudah digunakan. Silakan gunakan email lain.');
-    }
-    
-    // Normalize email (lowercase, trim)
-    const normalizedUser = {
-      ...user,
-      email: emailLower,
-    };
-    
-    const newUser = await storage.createUser(normalizedUser);
-    await get().loadUsers();
-    
-    // Sync user/license data ke Upstash (background, tidak block createUser)
-    const device = getDeviceProfile();
-    const account = buildAccountProfile();
-    const { settings } = get();
-    
-    syncUserLicenseToUpstash({
-      deviceId: device.deviceId,
-      accountId: account.accountId,
-      outletName: account.outletName,
-      ownerName: account.ownerName,
-      ownerPhone: account.ownerPhone,
-      ownerEmail: account.ownerEmail,
-      staff: account.staff,
-      licenseCode: settings.licenseCode,
-      licenseStatus: settings.licenseStatus as 'trial' | 'active' | 'expired' | 'revoked' | undefined,
-      licenseType: settings.licenseType,
-      licenseExpiresAt: settings.licenseExpiresAt,
-    }).catch((err) => {
-      console.warn('Sync user data ke Upstash gagal (akan retry saat online):', err);
-    });
-    
-    return newUser;
-  },
+    createUser: async (user) => {
+      const storage = get().storage;
+      if (!storage) throw new Error('Storage not initialized');
 
-  updateUser: async (id, user) => {
-    const storage = get().storage;
-    if (!storage) throw new Error('Storage not initialized');
-    
-    // Validasi email harus unique (case-insensitive) jika email diubah
-    if (user.email) {
+      if (!user.email || !user.email.trim()) {
+        throw new Error('Email wajib diisi');
+      }
+
       const emailLower = user.email.toLowerCase().trim();
       await get().loadUsers();
       const existingUsers = get().users;
-      
+
       const emailExists = existingUsers.some(
-        u => u.email.toLowerCase() === emailLower && u.id !== id
+        u => u.email.toLowerCase() === emailLower
       );
-      
+
       if (emailExists) {
         throw new Error('Email sudah digunakan. Silakan gunakan email lain.');
       }
-      
-      // Normalize email (lowercase, trim)
-      user = {
+
+      const normalizedUser = {
         ...user,
         email: emailLower,
       };
-    }
-    
-    const updated = await storage.updateUser(id, user);
-    await get().loadUsers();
-    return updated;
-  },
 
-  deleteUser: async (id) => {
-    const storage = get().storage;
-    if (!storage) throw new Error('Storage not initialized');
-    await storage.deleteUser(id);
-    await get().loadUsers();
-  },
+      const newUser = await storage.createUser(normalizedUser);
+      await get().loadUsers();
+      return newUser;
+    },
 
-  loadProducts: async () => {
-    const storage = get().storage;
-    if (!storage) return;
-    const products = await storage.getProducts();
-    set({ products });
-  },
+    updateUser: async (id, user) => {
+      const storage = get().storage;
+      if (!storage) throw new Error('Storage not initialized');
+      const updatedUser = await storage.updateUser(id, user);
+      await get().loadUsers();
+      return updatedUser;
+    },
 
-  createProduct: async (product) => {
-    const storage = get().storage;
-    if (!storage) throw new Error('Storage not initialized');
-    const newProduct = await storage.createProduct(product);
-    await get().loadProducts();
-    return newProduct;
-  },
+    deleteUser: async (id) => {
+      const storage = get().storage;
+      if (!storage) throw new Error('Storage not initialized');
+      await storage.deleteUser(id);
+      await get().loadUsers();
+    },
 
-  updateProduct: async (id, product) => {
-    const storage = get().storage;
-    if (!storage) throw new Error('Storage not initialized');
-    const updated = await storage.updateProduct(id, product);
-    await get().loadProducts();
-    return updated;
-  },
+    // ====================================================================
+    // PRODUCTS
+    // ====================================================================
 
-  deleteProduct: async (id) => {
-    const storage = get().storage;
-    if (!storage) throw new Error('Storage not initialized');
-    await storage.deleteProduct(id);
-    await get().loadProducts();
-  },
-
-  loadCategories: async () => {
-    const storage = get().storage;
-    if (!storage) return;
-    const categories = await storage.getCategories();
-    set({ categories });
-  },
-
-  createCategory: async (category) => {
-    const storage = get().storage;
-    if (!storage) throw new Error('Storage not initialized');
-    const newCategory = await storage.createCategory(category);
-    await get().loadCategories();
-    return newCategory;
-  },
-
-  updateCategory: async (id, category) => {
-    const storage = get().storage;
-    if (!storage) throw new Error('Storage not initialized');
-    const updated = await storage.updateCategory(id, category);
-    await get().loadCategories();
-    return updated;
-  },
-
-  deleteCategory: async (id) => {
-    const storage = get().storage;
-    if (!storage) throw new Error('Storage not initialized');
-    await storage.deleteCategory(id);
-    await get().loadCategories();
-  },
-
-  loadOrders: async () => {
-    const storage = get().storage;
-    if (!storage) return;
-    const orders = await storage.getOrders();
-    set({ orders });
-  },
-
-  createOrder: async (order) => {
-    const storage = get().storage;
-    if (!storage) throw new Error('Storage not initialized');
-    const newOrder = await storage.createOrder(order);
-    await get().loadOrders();
-    get().clearCart();
-    return newOrder;
-  },
-
-  updateOrder: async (id, order) => {
-    const storage = get().storage;
-    if (!storage) throw new Error('Storage not initialized');
-    const updated = await storage.updateOrder(id, order);
-    await get().loadOrders();
-    return updated;
-  },
-
-  addToCart: (product, quantity = 1) => {
-    const cart = get().cart;
-    const existing = cart.find(item => item.productId === product.id);
-    if (existing) {
-      get().updateCartQuantity(product.id, existing.quantity + quantity);
-    } else {
-      set({
-        cart: [
-          ...cart,
-          {
-            productId: product.id,
-            productName: product.name,
-            quantity,
-            price: product.price,
-          },
-        ],
-      });
-    }
-  },
-
-  removeFromCart: (productId) => {
-    set({ cart: get().cart.filter(item => item.productId !== productId) });
-  },
-
-  updateCartQuantity: (productId, quantity) => {
-    if (quantity <= 0) {
-      get().removeFromCart(productId);
-      return;
-    }
-    set({
-      cart: get().cart.map(item =>
-        item.productId === productId ? { ...item, quantity } : item
-      ),
-    });
-  },
-
-  clearCart: () => {
-    set({ cart: [] });
-  },
-
-  loadSettings: async () => {
-    const storage = get().storage;
-    if (!storage) return;
-    const settings = applyLocalReceiptLogo(await storage.getSettings());
-    set({ settings });
-    syncLicenseStateFromSettings(settings);
-  },
-
-  updateSettings: async (newSettings) => {
-    const storage = get().storage;
-    if (!storage) throw new Error('Storage not initialized');
-    if (typeof newSettings.receiptLogo !== 'undefined') {
-      setLocalReceiptLogo(newSettings.receiptLogo || '');
-    }
-    const targetType = get().settings.storageType;
-    const payload = sanitizeSettingsPayload(newSettings, targetType);
-    const updated = await storage.updateSettings(payload);
-    const merged = applyLocalReceiptLogo(updated);
-    set({ settings: merged });
-    syncLicenseStateFromSettings(merged);
-    scheduleAutoSync();
-  },
-
-  ensureLicense: async () => {
-    const { settings } = get();
-    const device = getDeviceProfile();
-    
-    // 1. Cek dulu di Redis apakah sudah ada user account record
-    try {
-      const { fetchUserAccountRecord } = await import('@/lib/licenseStore');
-      const existing = await fetchUserAccountRecord(device.deviceId);
+    loadProducts: async () => {
+      const storage = get().storage;
+      const currentBranch = get().currentBranch;
+      if (!storage) throw new Error('[STORAGE] Storage not initialized');
+      if (!currentBranch) throw new Error('[STORAGE] Pilih cabang terlebih dahulu');
+      console.log('[STORAGE] Loading products for branch:', currentBranch);
       
-      if (existing) {
-        // 2. Kalau sudah ada → baca license status & cek expired
-        console.log('[ensureLicense] User account ditemukan di Redis, membaca license status');
-        
-        if (existing.licenseCode) {
-          const licenseRecord = await fetchLicenseRecord(existing.licenseCode);
-          
-          if (licenseRecord) {
-            // Update local settings dari Redis
-            const isLifetime = isLifetimePlan(licenseRecord.type);
-            const expires = licenseRecord.expiresAt 
-              ? new Date(licenseRecord.expiresAt) 
-              : null;
-            const isExpired = !isLifetime && expires && expires.getTime() <= Date.now();
-            
-            await persistLicenseSettings({
-              licenseCode: licenseRecord.code,
-              licenseToken: licenseRecord.code,
-              licenseType: licenseRecord.type,
-              licenseStatus: isExpired ? 'expired' : (licenseRecord.status as LicenseStatusState),
-              licenseExpiresAt: licenseRecord.expiresAt,
-              licenseDeviceId: licenseRecord.deviceId,
-              licenseMessage: isExpired 
-                ? 'Trial sudah habis. Silakan aktivasi lisensi.' 
-                : isLifetime
-                ? 'Lisensi lifetime aktif.'
-                : 'Trial aktif dari Redis.',
-              licensePendingSync: false,
-              licenseLastSyncedAt: licenseRecord.lastSyncedAt || new Date().toISOString(),
-            });
-            
-            // Jika expired, trigger overlay (lifetime tidak akan expired)
-            if (isExpired) {
-              set({ isLicenseModalOpen: true });
-            }
-            return;
+      // Get all products first
+      const allProducts = await storage.getProducts();
+      console.log('[STORAGE] Total products in storage:', allProducts.length);
+      
+      // Check if any products are missing branchId
+      const productsWithoutBranch = allProducts.filter(p => !p.branchId);
+      if (productsWithoutBranch.length > 0) {
+        console.log('[STORAGE] Found', productsWithoutBranch.length, 'products without branchId, migrating...');
+        // Migrate products without branchId to current branch
+        for (const product of productsWithoutBranch) {
+          try {
+            await storage.updateProduct(product.id, { branchId: currentBranch });
+            console.log('[STORAGE] Migrated product:', product.id, 'to branch:', currentBranch);
+          } catch (err) {
+            console.error('[STORAGE] Failed to migrate product:', product.id, err);
           }
         }
       }
-    } catch (error) {
-      console.warn('[ensureLicense] Gagal baca dari Redis, lanjut ke trial lokal:', error);
-    }
-    
-    // 3. Kalau ga ada di Redis → write otomatis (trial)
-    // Tapi cek dulu apakah local settings sudah punya license valid
-    if (settings.licenseStatus && settings.licenseStatus !== 'revoked') {
-      if (settings.licenseExpiresAt) {
-        const expires = new Date(settings.licenseExpiresAt);
-        if (expires.getTime() > Date.now()) {
-          syncLicenseStateFromSettings(settings);
-          // Sync ke Redis juga
-          const account = buildAccountProfile();
-          const { syncUserLicenseToUpstash } = await import('@/lib/licenseStore');
-          syncUserLicenseToUpstash({
-            deviceId: device.deviceId,
-            accountId: account.accountId,
-            outletName: account.outletName,
-            ownerName: account.ownerName,
-            ownerPhone: account.ownerPhone,
-            ownerEmail: account.ownerEmail,
-            staff: account.staff,
-            licenseCode: settings.licenseCode,
-            licenseStatus: settings.licenseStatus as 'trial' | 'active' | 'expired' | 'revoked' | undefined,
-            licenseType: settings.licenseType,
-            licenseExpiresAt: settings.licenseExpiresAt,
-          }).catch((err) => console.warn('Sync ke Redis gagal:', err));
-          return;
+      
+      // Now load products for current branch
+      const products = await storage.getProducts(currentBranch);
+      console.log('[STORAGE] Loaded', products.length, 'products for branch', currentBranch);
+      set({ products });
+    },
+
+    createProduct: async (product) => {
+      const storage = get().storage;
+      const currentBranch = get().currentBranch;
+      if (!storage) throw new Error('[STORAGE] Storage not initialized');
+      if (!currentBranch) throw new Error('[STORAGE] Pilih cabang terlebih dahulu');
+      const productWithBranch = { ...product, branchId: currentBranch };
+      const newProduct = await storage.createProduct(productWithBranch);
+      await get().loadProducts();
+      return newProduct;
+    },
+
+    updateProduct: async (id, product) => {
+      const storage = get().storage;
+      if (!storage) throw new Error('[STORAGE] Storage not initialized');
+      const updatedProduct = await storage.updateProduct(id, product);
+      await get().loadProducts();
+      return updatedProduct;
+    },
+
+    deleteProduct: async (id) => {
+      const storage = get().storage;
+      if (!storage) throw new Error('[STORAGE] Storage not initialized');
+      await storage.deleteProduct(id);
+      await get().loadProducts();
+    },
+
+    // ====================================================================
+    // CATEGORIES
+    // ====================================================================
+
+    loadCategories: async () => {
+      const storage = get().storage;
+      const currentBranch = get().currentBranch;
+      if (!storage) throw new Error('[STORAGE] Storage not initialized');
+      if (!currentBranch) throw new Error('[STORAGE] Pilih cabang terlebih dahulu');
+      
+      // Get all categories first
+      const allCategories = await storage.getCategories();
+      
+      // Check if any categories are missing branchId
+      const categoriesWithoutBranch = allCategories.filter(c => !c.branchId);
+      if (categoriesWithoutBranch.length > 0) {
+        console.log('[STORAGE] Found', categoriesWithoutBranch.length, 'categories without branchId, migrating...');
+        // Migrate categories without branchId to current branch
+        for (const category of categoriesWithoutBranch) {
+          try {
+            await storage.updateCategory(category.id, { branchId: currentBranch });
+          } catch (err) {
+            console.error('[STORAGE] Failed to migrate category:', category.id, err);
+          }
         }
       }
-    }
-    
-    // 4. Kalau local juga ga ada → request trial baru
-    await requestTrial();
-  },
+      
+      const categories = await storage.getCategories(currentBranch);
+      set({ categories });
+    },
 
-  refreshLicenseStatus: async ({ force = false } = {}) => {
-    const { settings } = get();
-    await syncPendingTrialWithServer();
-    if (!settings.licenseCode) return;
-    if (!force && settings.licenseLastSyncedAt) {
-      const last = new Date(settings.licenseLastSyncedAt);
-      if (Date.now() - last.getTime() < 3 * 60 * 60 * 1000) {
-        return;
+    createCategory: async (category) => {
+      const storage = get().storage;
+      const currentBranch = get().currentBranch;
+      if (!storage) throw new Error('[STORAGE] Storage not initialized');
+      if (!currentBranch) throw new Error('[STORAGE] Pilih cabang terlebih dahulu');
+      const categoryWithBranch = { ...category, branchId: currentBranch };
+      const newCategory = await storage.createCategory(categoryWithBranch);
+      await get().loadCategories();
+      return newCategory;
+    },
+
+    updateCategory: async (id, category) => {
+      const storage = get().storage;
+      if (!storage) throw new Error('[STORAGE] Storage not initialized');
+      const updatedCategory = await storage.updateCategory(id, category);
+      await get().loadCategories();
+      return updatedCategory;
+    },
+
+    deleteCategory: async (id) => {
+      const storage = get().storage;
+      if (!storage) throw new Error('[STORAGE] Storage not initialized');
+      await storage.deleteCategory(id);
+      await get().loadCategories();
+    },
+
+    // ====================================================================
+    // ORDERS
+    // ====================================================================
+
+    loadOrders: async () => {
+      const storage = get().storage;
+      const currentBranch = get().currentBranch;
+      if (!storage) throw new Error('[STORAGE] Storage not initialized');
+      if (!currentBranch) throw new Error('[STORAGE] Pilih cabang terlebih dahulu');
+      const orders = await storage.getOrders(currentBranch);
+      set({ orders });
+    },
+
+    createOrder: async (order) => {
+      const storage = get().storage;
+      const currentBranch = get().currentBranch;
+      if (!storage) throw new Error('[STORAGE] Storage not initialized');
+      if (!currentBranch) throw new Error('[STORAGE] Pilih cabang terlebih dahulu');
+      const orderWithBranch = { ...order, branchId: currentBranch };
+      const newOrder = await storage.createOrder(orderWithBranch);
+      await get().loadOrders();
+      return newOrder;
+    },
+
+    updateOrder: async (id, order) => {
+      const storage = get().storage;
+      if (!storage) throw new Error('[STORAGE] Storage not initialized');
+      const updatedOrder = await storage.updateOrder(id, order);
+      await get().loadOrders();
+      return updatedOrder;
+    },
+
+    deleteOrder: async (id) => {
+      const storage = get().storage;
+      if (!storage) throw new Error('Storage not initialized');
+      await storage.deleteOrder(id);
+      await get().loadOrders();
+    },
+
+    // ====================================================================
+    // TABLES
+    // ====================================================================
+
+    loadTables: async () => {
+      const storage = get().storage;
+      const currentBranch = get().currentBranch;
+      if (!storage) throw new Error('[STORAGE] Storage not initialized');
+      if (!currentBranch) throw new Error('[STORAGE] Pilih cabang terlebih dahulu');
+      console.log('[STORAGE] Loading tables for branch:', currentBranch);
+      
+      // Get all tables first
+      const allTables = await storage.getTables();
+      console.log('[STORAGE] Total tables in storage:', allTables.length);
+      
+      // Check if any tables are missing branchId
+      const tablesWithoutBranch = allTables.filter(t => !t.branchId);
+      if (tablesWithoutBranch.length > 0) {
+        console.log('[STORAGE] Found', tablesWithoutBranch.length, 'tables without branchId, migrating...');
+        // Migrate tables without branchId to current branch
+        for (const table of tablesWithoutBranch) {
+          try {
+            await storage.updateTable(table.id, { branchId: currentBranch });
+            console.log('[STORAGE] Migrated table:', table.id, 'to branch:', currentBranch);
+          } catch (err) {
+            console.error('[STORAGE] Failed to migrate table:', table.id, err);
+          }
+        }
       }
-    }
-    try {
-      const record = await fetchLicenseRecord(settings.licenseCode);
-      if (!record) return;
-      const mappedStatus: LicenseStatusState =
-        record.status === 'unused'
-          ? 'unknown'
-          : (record.status as LicenseStatusState);
-      await persistLicenseSettings({
-        licenseStatus: mappedStatus,
-        licenseType: record.type,
-        licenseExpiresAt: record.expiresAt,
-        licenseDeviceId: record.deviceId,
-        licenseMessage:
-          record.status === 'revoked'
-            ? 'Lisensi dicabut oleh admin.'
-            : undefined,
-        licensePendingSync: false,
-        licenseLastSyncedAt: record.lastSyncedAt || new Date().toISOString(),
+      
+      // Now load tables for current branch
+      const tables = await storage.getTables(currentBranch);
+      console.log('[STORAGE] Loaded', tables.length, 'tables for branch', currentBranch);
+      set({ tables });
+    },
+
+    createTable: async (table) => {
+      const storage = get().storage;
+      const currentBranch = get().currentBranch;
+      if (!storage) throw new Error('[STORAGE] Storage not initialized');
+      if (!currentBranch) throw new Error('[STORAGE] Pilih cabang terlebih dahulu');
+      const tableWithBranch = { ...table, branchId: currentBranch };
+      const newTable = await storage.createTable(tableWithBranch);
+      await get().loadTables();
+      return newTable;
+    },
+
+    updateTable: async (id, table) => {
+      const storage = get().storage;
+      if (!storage) throw new Error('[STORAGE] Storage not initialized');
+      const updatedTable = await storage.updateTable(id, table);
+      await get().loadTables();
+      return updatedTable;
+    },
+
+    deleteTable: async (id) => {
+      const storage = get().storage;
+      if (!storage) throw new Error('[STORAGE] Storage not initialized');
+      await storage.deleteTable(id);
+      await get().loadTables();
+    },
+
+    // ====================================================================
+    // STOCK MOVEMENTS
+    // ====================================================================
+
+    loadStockMovements: async () => {
+      const storage = get().storage;
+      const currentBranch = get().currentBranch;
+      if (!storage) throw new Error('[STORAGE] Storage not initialized');
+      if (!currentBranch) throw new Error('[STORAGE] Pilih cabang terlebih dahulu');
+      console.log('[STORAGE] Loading stock movements for branch:', currentBranch);
+      
+      // Get all stock movements first
+      const allMovements = await storage.getStockMovements();
+      console.log('[STORAGE] Total stock movements in storage:', allMovements.length);
+      
+      // Check if any movements are missing branchId
+      const movementsWithoutBranch = allMovements.filter(m => !m.branchId);
+      if (movementsWithoutBranch.length > 0) {
+        console.log('[STORAGE] Found', movementsWithoutBranch.length, 'stock movements without branchId, migrating...');
+        // Migrate movements without branchId to current branch
+        for (const movement of movementsWithoutBranch) {
+          try {
+            await storage.updateStockMovement(movement.id, { branchId: currentBranch });
+            console.log('[STORAGE] Migrated stock movement:', movement.id, 'to branch:', currentBranch);
+          } catch (err) {
+            console.error('[STORAGE] Failed to migrate stock movement:', movement.id, err);
+          }
+        }
+      }
+      
+      // Now load stock movements for current branch
+      const movements = await storage.getStockMovements(currentBranch);
+      console.log('[STORAGE] Loaded', movements.length, 'stock movements for branch', currentBranch);
+      set({ stockMovements: movements });
+    },
+
+    createStockMovement: async (movement) => {
+      const storage = get().storage;
+      const currentBranch = get().currentBranch;
+      if (!storage) throw new Error('[STORAGE] Storage not initialized');
+      if (!currentBranch) throw new Error('[STORAGE] Pilih cabang terlebih dahulu');
+      const movementWithBranch = { ...movement, branchId: currentBranch };
+      const newMovement = await storage.createStockMovement(movementWithBranch);
+      await get().loadStockMovements();
+      return newMovement;
+    },
+
+    updateStockMovement: async (id, movement) => {
+      const storage = get().storage;
+      if (!storage) throw new Error('[STORAGE] Storage not initialized');
+      const updatedMovement = await storage.updateStockMovement(id, movement);
+      await get().loadStockMovements();
+      return updatedMovement;
+    },
+
+    deleteStockMovement: async (id) => {
+      const storage = get().storage;
+      if (!storage) throw new Error('[STORAGE] Storage not initialized');
+      await storage.deleteStockMovement(id);
+      await get().loadStockMovements();
+    },
+
+    // ====================================================================
+    // ACTIVITY LOGS
+    // ====================================================================
+
+    loadActivityLogs: async () => {
+      const storage = get().storage;
+      const currentBranch = get().currentBranch;
+      if (!storage) throw new Error('[STORAGE] Storage not initialized');
+      if (!currentBranch) throw new Error('[STORAGE] Pilih cabang terlebih dahulu');
+      console.log('[STORAGE] Loading activity logs for branch:', currentBranch);
+      
+      // Get all activity logs first
+      const allLogs = await storage.getActivityLogs();
+      console.log('[STORAGE] Total activity logs in storage:', allLogs.length);
+      
+      // Check if any logs are missing branchId
+      const logsWithoutBranch = allLogs.filter(l => !l.branchId);
+      if (logsWithoutBranch.length > 0) {
+        console.log('[STORAGE] Found', logsWithoutBranch.length, 'activity logs without branchId, migrating...');
+        // Migrate logs without branchId to current branch
+        for (const log of logsWithoutBranch) {
+          try {
+            await storage.updateActivityLog(log.id, { branchId: currentBranch });
+            console.log('[STORAGE] Migrated activity log:', log.id, 'to branch:', currentBranch);
+          } catch (err) {
+            console.error('[STORAGE] Failed to migrate activity log:', log.id, err);
+          }
+        }
+      }
+      
+      // Now load activity logs for current branch
+      const logs = await storage.getActivityLogs(currentBranch);
+      console.log('[STORAGE] Loaded', logs.length, 'activity logs for branch', currentBranch);
+      set({ activityLogs: logs });
+    },
+
+    createActivityLog: async (log) => {
+      const storage = get().storage;
+      const currentBranch = get().currentBranch;
+      if (!storage) throw new Error('[STORAGE] Storage not initialized');
+      if (!currentBranch) throw new Error('[STORAGE] Pilih cabang terlebih dahulu');
+      const logWithBranch = { ...log, branchId: currentBranch };
+      const newLog = await storage.createActivityLog(logWithBranch);
+      await get().loadActivityLogs();
+      return newLog;
+    },
+
+    // ====================================================================
+    // CART
+    // ====================================================================
+
+    addToCart: (product, quantity = 1) => {
+      const cart = get().cart;
+      const existingItem = cart.find(item => item.productId === product.id);
+
+      if (existingItem) {
+        existingItem.quantity += quantity;
+      } else {
+        cart.push({
+          productId: product.id,
+          productName: product.name,
+          quantity,
+          price: product.price,
+        });
+      }
+
+      set({ cart: [...cart] });
+    },
+
+    removeFromCart: (productId) => {
+      const cart = get().cart.filter(item => item.productId !== productId);
+      set({ cart });
+    },
+
+    updateCartQuantity: (productId, quantity) => {
+      const cart = get().cart;
+      const item = cart.find(item => item.productId === productId);
+      if (item) {
+        item.quantity = quantity;
+        set({ cart: [...cart] });
+      }
+    },
+
+    clearCart: () => {
+      set({ cart: [] });
+    },
+
+    // ====================================================================
+    // SETTINGS
+    // ====================================================================
+
+    loadSettings: async () => {
+      const storage = get().storage;
+      if (!storage) throw new Error('Storage not initialized');
+      const settings = applyLocalReceiptLogo(await storage.getSettings());
+      set({ settings });
+      syncLicenseStateFromSettings(settings);
+    },
+
+    updateSettings: async (settings) => {
+      const storage = get().storage;
+      if (!storage) throw new Error('Storage not initialized');
+      const updatedSettings = applyLocalReceiptLogo(
+        await storage.updateSettings(sanitizeSettingsPayload(settings, get().storageType))
+      );
+      set({ settings: updatedSettings });
+      syncLicenseStateFromSettings(updatedSettings);
+    },
+
+    // ====================================================================
+    // BRANCH MANAGEMENT
+    // ====================================================================
+
+    setCurrentBranch: (branchId) => {
+      set({ currentBranch: branchId });
+      // Persist to localStorage
+      if (typeof window !== 'undefined' && window.localStorage) {
+        localStorage.setItem('catatan-harianku-current-branch', branchId);
+      }
+      // Reload all data for new branch
+      get().loadProducts().catch(err => console.error('[STORAGE] Error loading products:', err));
+      get().loadOrders().catch(err => console.error('[STORAGE] Error loading orders:', err));
+      get().loadCategories().catch(err => console.error('[STORAGE] Error loading categories:', err));
+      get().loadTables().catch(err => console.error('[STORAGE] Error loading tables:', err));
+      get().loadStockMovements().catch(err => console.error('[STORAGE] Error loading stock movements:', err));
+      get().loadActivityLogs().catch(err => console.error('[STORAGE] Error loading activity logs:', err));
+    },
+
+    loadBranches: async () => {
+      const storage = get().storage;
+      if (!storage) throw new Error('Storage not initialized');
+      // Placeholder - branches would be loaded from storage
+      set({ branches: [] });
+    },
+
+    getUserBranches: async (userId) => {
+      const storage = get().storage;
+      if (!storage) throw new Error('Storage not initialized');
+      
+      // Get branches for this user
+      const branches = await storage.getUserBranches(userId);
+      
+      // Fix branches with empty ownerId (migration)
+      const fixedBranches = branches.map(b => {
+        if (!b.ownerId && b.managers && b.managers.length > 0) {
+          // If ownerId is empty but managers exist, use first manager as owner
+          return { ...b, ownerId: b.managers[0] };
+        }
+        return b;
       });
-    } catch (error) {
-      console.warn('Refresh license gagal:', error);
-    }
-  },
+      
+      // If any branches were fixed, update them
+      if (fixedBranches.some((b, i) => b.ownerId !== branches[i].ownerId)) {
+        console.log('[STORE] Fixing branches with empty ownerId...');
+        for (let i = 0; i < fixedBranches.length; i++) {
+          if (fixedBranches[i].ownerId !== branches[i].ownerId) {
+            try {
+              await storage.updateBranch(fixedBranches[i].id, { ownerId: fixedBranches[i].ownerId });
+            } catch (err) {
+              console.error('[STORE] Failed to fix branch:', err);
+            }
+          }
+        }
+      }
+      
+      return fixedBranches;
+    },
 
-  activateLicenseCode: async (code: string) => {
-    if (!code) {
-      throw new Error('Kode lisensi wajib diisi');
-    }
-    set({ isLicenseRequesting: true });
-    try {
-      const device = getDeviceProfile();
-      const account = buildAccountProfile();
-      const record = await fetchLicenseRecord(code);
-      if (!record) {
-        throw new Error('Kode lisensi tidak ditemukan');
+    createBranch: async (branch) => {
+      const storage = get().storage;
+      if (!storage) throw new Error('Storage not initialized');
+      
+      // Create branch in storage - use provided ownerId or current user
+      const finalOwnerId = branch.ownerId || get().currentUser?.id || '';
+      console.log('[STORE] Creating branch with ownerId:', finalOwnerId, 'provided:', branch.ownerId);
+      
+      const newBranch = await storage.createBranch({
+        ...branch,
+        ownerId: finalOwnerId,
+      });
+      
+      console.log('[STORE] Branch created:', newBranch.id, 'ownerId:', newBranch.ownerId);
+      return newBranch;
+    },
+
+    updateBranch: async (id, branch) => {
+      const storage = get().storage;
+      if (!storage) throw new Error('Storage not initialized');
+      
+      // Update branch in storage
+      const updated = await storage.updateBranch(id, branch);
+      return updated;
+    },
+
+    deleteBranch: async (id) => {
+      const storage = get().storage;
+      if (!storage) throw new Error('Storage not initialized');
+      
+      // Delete branch from storage
+      await storage.deleteBranch(id);
+    },
+
+    // ====================================================================
+    // EVENT SUBSCRIPTION
+    // ====================================================================
+
+    subscribeToDelta: (entity, callback) => {
+      const listeners = get().syncListeners;
+      if (!listeners.has(entity)) {
+        listeners.set(entity, new Set());
       }
-      if (record.status === 'revoked') {
-        throw new Error('Lisensi ini sudah dicabut');
-      }
-      if (
-        record.status === 'active' &&
-        record.deviceId &&
-        record.deviceId !== device.deviceId
-      ) {
-        throw new Error('Lisensi ini terikat pada perangkat lain');
-      }
-      const now = new Date();
-      const duration =
-        record.durationDays || getLicenseDurationDays(record.type);
-      const expiresAt = isLifetimePlan(record.type)
-        ? undefined
-        : new Date(now.getTime() + duration * 86400000).toISOString();
-      const updatedRecord: LicenseRecord = {
-        ...record,
-        status: 'active',
-        deviceId: device.deviceId,
-        updatedAt: now.toISOString(),
-        activatedAt: now.toISOString(),
-        expiresAt,
-        lastSyncedAt: now.toISOString(),
-        accountName: account.accountId,
-        outletName: account.outletName,
-        staff: account.staff,
+      listeners.get(entity)!.add(callback);
+
+      return () => {
+        listeners.get(entity)?.delete(callback);
       };
-      await saveLicenseRecord(updatedRecord);
-      await appendLicenseLog(code, {
-        event: 'activate',
-        timestamp: now.toISOString(),
-        deviceId: device.deviceId,
-      });
-      await persistLicenseSettings({
-        licenseCode: code,
-        licenseToken: code,
-        licenseType: record.type,
-        licenseStatus: 'active',
-        licenseExpiresAt: expiresAt,
-        licenseDeviceId: device.deviceId,
-        licenseMessage: `Lisensi ${record.type} aktif.`,
-        licensePendingSync: false,
-        licenseLastSyncedAt: now.toISOString(),
-      });
-    } finally {
-      set({ isLicenseRequesting: false });
-    }
-  },
+    },
+
+    unsubscribeFromDelta: (entity, callback) => {
+      get().syncListeners.get(entity)?.delete(callback);
+    },
+
+    getSyncEvents: (since) => {
+      return get().syncQueue.filter(event => new Date(event.timestamp).getTime() >= since);
+    },
+
+    // ====================================================================
+    // LICENSE
+    // ====================================================================
+
+    ensureLicense: async () => {
+      // Placeholder
+    },
+
+    refreshLicenseStatus: async () => {
+      // Placeholder
+    },
+
+    activateLicenseCode: async () => {
+      // Placeholder
+    },
+
+    initializeBatchSync: async () => {
+      // Placeholder
+    },
+
+    scheduleBatchSync: () => {
+      // Placeholder
+    },
   };
 });
-

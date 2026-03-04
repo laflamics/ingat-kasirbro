@@ -32,3 +32,5 @@ build/
 # OS
 Thumbs.db
 
+# External repos
+DantSu-ESCPOS-ThermalPrinter-Android/

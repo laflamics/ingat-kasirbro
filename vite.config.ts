@@ -1,6 +1,12 @@
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 import path from 'path';
+import { readFileSync } from 'fs';
+
+// Read version from package.json
+const packageJson = JSON.parse(
+  readFileSync(path.resolve(__dirname, 'package.json'), 'utf-8')
+);
 
 export default defineConfig({
   plugins: [react()],
@@ -11,8 +17,11 @@ export default defineConfig({
       '@electron': path.resolve(__dirname, './electron'),
     },
   },
+  define: {
+    'import.meta.env.VITE_APP_VERSION': JSON.stringify(packageJson.version),
+  },
   server: {
-    port: 5173,
+    port: 3000,
   },
   build: {
     outDir: 'dist',

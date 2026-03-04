@@ -1,19 +1,86 @@
-import { useState } from 'react';
+import { useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useStore } from '@/store/useStore';
 import { motion } from 'framer-motion';
-import { Server, Database } from 'lucide-react';
+import { Server, Database, QrCode } from 'lucide-react';
 import { useNotification } from '@/components/NotificationProvider';
 import { ensureProcessPolyfill } from '@/polyfills/process';
+import { parseQRData, validateSetupQRData } from '@/lib/qrCodeScanner';
 
 export default function ServerSelection() {
   const navigate = useNavigate();
   const { switchStorage } = useStore();
   const { notify } = useNotification();
-  const [selected, setSelected] = useState<'local' | 'redis'>('local');
-  const [redisUrl, setRedisUrl] = useState('');
-  const [redisToken, setRedisToken] = useState('');
+
+  // Load dari localStorage saat mount
+  const [selected, setSelected] = useState<'local' | 'redis'>(() => {
+    return (localStorage.getItem('storageType') as 'local' | 'redis') || 'local';
+  });
+  const [redisUrl, setRedisUrl] = useState(() => {
+    return localStorage.getItem('redisUrl') || '';
+  });
+  const [redisToken, setRedisToken] = useState(() => {
+    return localStorage.getItem('redisToken') || '';
+  });
+
   const [isLoading, setIsLoading] = useState(false);
+
+  // Save ke localStorage saat ada perubahan
+  useEffect(() => {
+    localStorage.setItem('storageType', selected);
+  }, [selected]);
+
+  useEffect(() => {
+    localStorage.setItem('redisUrl', redisUrl);
+  }, [redisUrl]);
+
+  useEffect(() => {
+    localStorage.setItem('redisToken', redisToken);
+  }, [redisToken]);
+  const handleScanQRClick = async () => {
+    try {
+      // Use the browser's file input to select an image
+      const input = document.createElement('input');
+      input.type = 'file';
+      input.accept = 'image/*';
+      input.onchange = async (e) => {
+        const file = (e.target as HTMLInputElement).files?.[0];
+        if (!file) return;
+
+        // Read the file and try to decode it
+        const reader = new FileReader();
+        reader.onload = async (event) => {
+          try {
+            const imageSrc = event.target?.result as string;
+            
+            // Use jsQR or similar to decode QR (install if needed)
+            // For now, we'll show a notification that camera/QR scanning needs a library
+            notify({
+              type: 'info',
+              title: 'QR Scanner',
+              message: 'Untuk scan QR code, silakan masukkan Redis URL & Token secara manual atau gunakan aplikasi QR scanner eksternal.',
+            });
+          } catch (error) {
+            console.error('Error decoding QR:', error);
+            notify({
+              type: 'error',
+              title: 'Gagal membaca QR',
+              message: 'Tidak bisa membaca file QR code. Coba lagi atau masukkan manual.',
+            });
+          }
+        };
+        reader.readAsDataURL(file);
+      };
+      input.click();
+    } catch (error) {
+      console.error('Error opening file picker:', error);
+      notify({
+        type: 'error',
+        title: 'Error',
+        message: 'Tidak bisa membuka file picker. Coba masukkan manual.',
+      });
+    }
+  };
 
   const handleContinue = async () => {
     setIsLoading(true);
@@ -102,7 +169,7 @@ export default function ServerSelection() {
           >
             <img
               src="/Logo.gif"
-              alt="Noxtiz POS"
+              alt="Ingat Kasir"
               style={{
                 width: '120px',
                 height: '120px',
@@ -120,7 +187,7 @@ export default function ServerSelection() {
               marginBottom: '8px',
             }}
           >
-            Noxtiz POS
+            Ingat Kasir
           </h1>
           <p style={{ color: '#a0a0b0', fontSize: '16px' }}>
             Pilih metode penyimpanan data
@@ -246,6 +313,23 @@ export default function ServerSelection() {
             exit={{ opacity: 0, height: 0 }}
             style={{ marginBottom: '24px', display: 'flex', flexDirection: 'column', gap: '12px' }}
           >
+            <button
+              className="btn btn-secondary"
+              onClick={handleScanQRClick}
+              style={{
+                width: '100%',
+                justifyContent: 'center',
+                gap: '8px',
+              }}
+            >
+              <QrCode size={18} />
+              Scan Setup QR Code
+            </button>
+            
+            <div style={{ textAlign: 'center', color: '#a0a0b0', fontSize: '12px' }}>
+              atau masukkan manual:
+            </div>
+
             <div>
               <label style={{ display: 'block', marginBottom: '8px', fontSize: '14px', color: '#a0a0b0' }}>
                 Redis URL

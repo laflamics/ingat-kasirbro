@@ -3,11 +3,13 @@ import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
 import { useStore } from './store/useStore';
 import ServerSelection from './pages/ServerSelection';
 import Login from './pages/Login';
-import SignUp from './pages/SignUp';
+import SignUp from './pages/SignUp_New';
+import TermsAndConditions from './pages/TermsAndConditions';
 import Dashboard from './pages/Dashboard';
 import POS from './pages/POS';
 import Products from './pages/Products';
 import Orders from './pages/Orders';
+import Customers from './pages/Customers';
 import Users from './pages/Users';
 import Settings from './pages/Settings';
 import SeedData from './pages/SeedData';
@@ -17,8 +19,15 @@ import ActivityLogs from './pages/ActivityLogs';
 import ClosingReport from './pages/ClosingReport';
 import UserGuide from './pages/UserGuide';
 import StorageTest from './pages/StorageTest';
+import DatabaseManager from './pages/DatabaseManager';
+import Reports from './pages/Reports';
+import Expenses from './pages/Expenses';
+import ServerManagement from './pages/ServerManagement';
+import Branches from './pages/Branches';
+import BranchSelection from './pages/BranchSelection';
 import Layout from './components/Layout';
 import LoadingScreen from './components/LoadingScreen';
+import UpdateChecker from './components/UpdateChecker';
 import { useNotification } from './components/NotificationProvider';
 
 function App() {
@@ -60,10 +69,13 @@ function App() {
 
   return (
     <BrowserRouter>
+      <UpdateChecker />
       <Routes>
         <Route path="/server-selection" element={<ServerSelection />} />
         <Route path="/login" element={<Login />} />
+        <Route path="/branch-selection" element={<BranchSelection />} />
         <Route path="/signup" element={<SignUp />} />
+        <Route path="/terms-and-conditions" element={<TermsAndConditions />} />
         <Route
           path="/"
           element={
@@ -123,9 +135,21 @@ function App() {
           }
         />
         <Route
+          path="/customers"
+          element={
+            currentUser ? (
+              <Layout>
+                <Customers />
+              </Layout>
+            ) : (
+              <Navigate to="/login" replace />
+            )
+          }
+        />
+        <Route
           path="/users"
           element={
-            currentUser && currentUser.role === 'admin' ? (
+            currentUser && (currentUser.role === 'admin' || currentUser.role === 'owner') ? (
               <Layout>
                 <Users />
               </Layout>
@@ -149,7 +173,7 @@ function App() {
         <Route
           path="/seed"
           element={
-            currentUser && currentUser.role === 'admin' ? (
+            currentUser && (currentUser.role === 'admin' || currentUser.role === 'owner') ? (
               <Layout>
                 <SeedData />
               </Layout>
@@ -224,6 +248,66 @@ function App() {
             <Layout>
               <StorageTest />
             </Layout>
+          }
+        />
+        <Route
+          path="/database"
+          element={
+            currentUser && (currentUser.role === 'admin' || currentUser.role === 'owner') ? (
+              <Layout>
+                <DatabaseManager />
+              </Layout>
+            ) : (
+              <Navigate to="/" replace />
+            )
+          }
+        />
+                <Route
+          path="/reports"
+          element={
+            currentUser && currentUser.role === 'owner' ? (
+              <Layout>
+                <Reports />
+              </Layout>
+            ) : (
+              <Navigate to="/" replace />
+            )
+          }
+        />
+        <Route
+          path="/expenses"
+          element={
+            currentUser ? (
+              <Layout>
+                <Expenses />
+              </Layout>
+            ) : (
+              <Navigate to="/" replace />
+            )
+          }
+        />
+        <Route
+          path="/server-management"
+          element={
+            currentUser && (currentUser.role === 'admin' || currentUser.role === 'owner') ? (
+              <Layout>
+                <ServerManagement />
+              </Layout>
+            ) : (
+              <Navigate to="/" replace />
+            )
+          }
+        />
+        <Route
+          path="/branches"
+          element={
+            currentUser && (currentUser.role === 'admin' || currentUser.role === 'owner') ? (
+              <Layout>
+                <Branches />
+              </Layout>
+            ) : (
+              <Navigate to="/" replace />
+            )
           }
         />
       </Routes>

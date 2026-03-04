@@ -7,7 +7,7 @@ import LicenseCountdownBadge from '@/components/LicenseCountdownBadge';
 import { useNotification } from '@/components/NotificationProvider';
 
 export default function Inventory() {
-  const { products, loadProducts, currentUser, storage } = useStore();
+  const { products, loadProducts, currentUser, storage, subscribeToDelta } = useStore();
   const { notify } = useNotification();
   const [stockMovements, setStockMovements] = useState<StockMovement[]>([]);
   const [inventoryReport, setInventoryReport] = useState<InventoryReport[]>([]);
@@ -26,7 +26,16 @@ export default function Inventory() {
     loadProducts();
     loadStockMovements();
     loadInventoryReport();
-  }, [loadProducts, selectedPeriod]);
+
+    // Subscribe to inventory changes from other devices
+    const unsubscribe = subscribeToDelta('inventory', () => {
+      console.log('[Inventory] Sync event received - reloading data');
+      loadStockMovements();
+      loadInventoryReport();
+    });
+
+    return unsubscribe;
+  }, [loadProducts, subscribeToDelta, selectedPeriod]);
 
   const loadStockMovements = async () => {
     try {
@@ -71,6 +80,7 @@ export default function Inventory() {
         reference,
         userId: currentUser.id,
         userName: currentUser.username,
+        branchId: useStore.getState().currentBranch || '',
         notes: formData.get('notes') as string,
       };
 
@@ -79,12 +89,14 @@ export default function Inventory() {
         
         // Log stock activity
         if (storage && currentUser) {
+          const { currentBranch } = useStore.getState();
           await storage.createActivityLog({
             category: 'stock',
             action: 'stock_in',
             description: `Stock masuk: ${selectedProduct.name} (+${quantity})`,
             userId: currentUser.id,
             userName: currentUser.username,
+            branchId: currentBranch || '',
             details: {
               productId: selectedProduct.id,
               productName: selectedProduct.name,
@@ -142,6 +154,7 @@ export default function Inventory() {
         reason,
         userId: currentUser.id,
         userName: currentUser.username,
+        branchId: useStore.getState().currentBranch || '',
         notes: formData.get('notes') as string,
       };
 
@@ -150,12 +163,14 @@ export default function Inventory() {
         
         // Log stock activity
         if (storage && currentUser) {
+          const { currentBranch } = useStore.getState();
           await storage.createActivityLog({
             category: 'stock',
             action: 'stock_out',
             description: `Stock keluar: ${selectedProduct.name} (-${quantity})`,
             userId: currentUser.id,
             userName: currentUser.username,
+            branchId: currentBranch || '',
             details: {
               productId: selectedProduct.id,
               productName: selectedProduct.name,
@@ -204,6 +219,7 @@ export default function Inventory() {
         reason,
         userId: currentUser.id,
         userName: currentUser.username,
+        branchId: useStore.getState().currentBranch || '',
         notes: formData.get('notes') as string,
       };
 
@@ -212,12 +228,14 @@ export default function Inventory() {
         
         // Log stock activity
         if (storage && currentUser) {
+          const { currentBranch } = useStore.getState();
           await storage.createActivityLog({
             category: 'inventory',
             action: 'adjustment',
             description: `Adjustment stok: ${selectedProduct.name} (${difference > 0 ? '+' : ''}${difference})`,
             userId: currentUser.id,
             userName: currentUser.username,
+            branchId: currentBranch || '',
             details: {
               productId: selectedProduct.id,
               productName: selectedProduct.name,
